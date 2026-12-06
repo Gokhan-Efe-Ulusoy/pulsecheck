@@ -17,13 +17,16 @@ func TestPool_ConcurrencyLimit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current := atomic.AddInt32(&active, 1)
 		for {
-			if current > maxActive {
-				atomic.CompareAndSwapInt32(&maxActive, maxActive, current)
+			observed := atomic.LoadInt32(&maxActive)
+			if current <= observed {
+				break
 			}
-			time.Sleep(50 * time.Millisecond)
-			atomic.AddInt32(&active, -1)
-			break
+			if atomic.CompareAndSwapInt32(&maxActive, observed, current) {
+				break
+			}
 		}
+		time.Sleep(50 * time.Millisecond)
+		atomic.AddInt32(&active, -1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -38,16 +41,18 @@ func TestPool_ConcurrencyLimit(t *testing.T) {
 		pool.Submit(server.URL, 0)
 	}
 
-	pool.Shutdown()
+	results := pool.Shutdown()
 
-	for range pool.Results() {
+	if len(results) != numJobs {
+		t.Errorf("Expected %d results, got %d", numJobs, len(results))
 	}
 
-	if maxActive > numWorkers {
-		t.Errorf("Max concurrent workers exceeded limit: got %d, want <= %d", maxActive, numWorkers)
+	peak := atomic.LoadInt32(&maxActive)
+	if peak > numWorkers {
+		t.Errorf("Max concurrent workers exceeded limit: got %d, want <= %d", peak, numWorkers)
 	}
-	if maxActive < numWorkers {
-		t.Logf("Max concurrent workers: %d (expected up to %d)", maxActive, numWorkers)
+	if peak < numWorkers {
+		t.Logf("Max concurrent workers: %d (expected up to %d)", peak, numWorkers)
 	}
 }
 
@@ -67,18 +72,15 @@ func TestPool_ResultsCollected(t *testing.T) {
 		pool.Submit(server.URL, 0)
 	}
 
-	pool.Shutdown()
+	results := pool.Shutdown()
 
-	count := 0
-	for result := range pool.Results() {
-		count++
+	if len(results) != numJobs {
+		t.Errorf("Expected %d results, got %d", numJobs, len(results))
+	}
+	for _, result := range results {
 		if result.Status != probe.StatusUp {
 			t.Errorf("Expected UP, got %s", result.Status)
 		}
-	}
-
-	if count != numJobs {
-		t.Errorf("Expected %d results, got %d", numJobs, count)
 	}
 }
 
@@ -96,15 +98,10 @@ func TestPool_Cancel(t *testing.T) {
 	pool.Submit(server.URL, 0)
 
 	pool.Cancel()
-	pool.Shutdown()
+	results := pool.Shutdown()
 
-	count := 0
-	for range pool.Results() {
-		count++
-	}
-
-	if count > 2 {
-		t.Errorf("Expected at most 2 results after cancel, got %d", count)
+	if len(results) > 2 {
+		t.Errorf("Expected at most 2 results after cancel, got %d", len(results))
 	}
 }
 
@@ -115,14 +112,9 @@ func TestPool_SubmitAfterCancel(t *testing.T) {
 	pool.Cancel()
 	pool.Submit("https://example.com", 0)
 
-	pool.Shutdown()
+	results := pool.Shutdown()
 
-	count := 0
-	for range pool.Results() {
-		count++
-	}
-
-	if count != 0 {
-		t.Errorf("Expected 0 results after submit on cancelled pool, got %d", count)
+	if len(results) != 0 {
+		t.Errorf("Expected 0 results after submit on cancelled pool, got %d", len(results))
 	}
 }

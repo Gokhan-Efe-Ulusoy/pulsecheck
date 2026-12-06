@@ -7,7 +7,6 @@ import (
 	"os"
 
 	"github.com/gokhan/pulsecheck/internal/config"
-	"github.com/gokhan/pulsecheck/internal/probe"
 	"github.com/gokhan/pulsecheck/internal/report"
 	"github.com/gokhan/pulsecheck/internal/runner"
 	"github.com/gokhan/pulsecheck/internal/stats"
@@ -38,12 +37,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		pool.Submit(url, cfg.Retries)
 	}
 
-	pool.Shutdown()
-
-	var results []*probe.Result
-	for result := range pool.Results() {
-		results = append(results, result)
-	}
+	results := pool.Shutdown()
 
 	summary := stats.CalculateSummary(results)
 

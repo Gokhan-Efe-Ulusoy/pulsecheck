@@ -112,18 +112,17 @@ URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel
 ### Worker Pool Pattern
 
 ```go
-// Pool creates N workers
-for i := 1; i <= workers; i++ {
-    go worker.Start(ctx)
-}
+// Pool starts a collector goroutine plus N workers. The collector
+// continuously drains the results channel so that workers are never
+// blocked on an unbuffered send while the caller is still submitting.
+pool.Start()
 
-// Jobs submitted to channel
+// Jobs are submitted to the job channel.
 pool.Submit(url, retries)
 
-// Results collected from channel
-for result := range pool.Results() {
-    results = append(results, result)
-}
+// Shutdown closes the job channel, waits for workers, closes the results
+// channel, waits for the collector, and returns all collected results.
+results := pool.Shutdown()
 ```
 
 ### Key Properties
