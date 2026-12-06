@@ -1,0 +1,9 @@
+# Public websites
+https://example.com
+https://google.com
+https://github.com
+
+# APIs
+https://api.github.com
+https://httpbin.org/status/200
+https://httpbin.org/status/503

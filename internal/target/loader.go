@@ -1,0 +1,78 @@
+package target
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"net/url"
+	"strings"
+)
+
+var (
+	ErrEmptyInput      = errors.New("no valid URLs found in input")
+	ErrInvalidURL      = errors.New("invalid URL format")
+	ErrUnsupportedScheme = errors.New("only HTTP and HTTPS schemes are supported")
+	ErrMissingHost     = errors.New("URL must have a host")
+)
+
+type Loader struct {
+	validator *Validator
+}
+
+func NewLoader() *Loader {
+	return &Loader{
+		validator: NewValidator(),
+	}
+}
+
+func (l *Loader) LoadFromFile(reader io.Reader) ([]string, error) {
+	var urls []string
+	scanner := bufio.NewScanner(reader)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		if err := l.validator.Validate(line); err != nil {
+			return nil, err
+		}
+
+		urls = append(urls, line)
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(urls) == 0 {
+		return nil, ErrEmptyInput
+	}
+
+	return urls, nil
+}
+
+type Validator struct{}
+
+func NewValidator() *Validator {
+	return &Validator{}
+}
+
+func (v *Validator) Validate(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ErrInvalidURL
+	}
+
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return ErrUnsupportedScheme
+	}
+
+	if parsed.Host == "" {
+		return ErrMissingHost
+	}
+
+	return nil
+}
