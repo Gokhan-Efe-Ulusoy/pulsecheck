@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/csv"
 	"io"
+	"strconv"
 
 	"github.com/gokhan/pulsecheck/internal/probe"
 	"github.com/gokhan/pulsecheck/internal/stats"
@@ -44,8 +45,6 @@ func WriteCSV(w io.Writer, summary stats.Summary, results []*probe.Result) error
 
 	return nil
 }
-
-import "strconv"
 
 func formatInt(i int) string {
 	if i == 0 {

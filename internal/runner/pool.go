@@ -9,13 +9,13 @@ import (
 )
 
 type Pool struct {
-	workers    int
-	probe      *probe.Probe
-	jobs       chan Job
-	results    chan *probe.Result
-	wg         sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
+	workers int
+	probe   *probe.Probe
+	jobs    chan Job
+	results chan *probe.Result
+	wg      sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 func NewPool(workers int, timeout time.Duration, retries int) *Pool {

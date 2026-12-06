@@ -9,8 +9,8 @@ import (
 )
 
 type JSONReport struct {
-	Summary SummaryJSON   `json:"summary"`
-	Results []ResultJSON  `json:"results"`
+	Summary SummaryJSON  `json:"summary"`
+	Results []ResultJSON `json:"results"`
 }
 
 type SummaryJSON struct {
@@ -26,14 +26,14 @@ type SummaryJSON struct {
 }
 
 type ResultJSON struct {
-	URL         string  `json:"url"`
-	Status      string  `json:"status"`
-	StatusCode  int     `json:"status_code,omitempty"`
-	LatencyMS   float64 `json:"latency_ms"`
+	URL             string  `json:"url"`
+	Status          string  `json:"status"`
+	StatusCode      int     `json:"status_code,omitempty"`
+	LatencyMS       float64 `json:"latency_ms"`
 	TotalDurationMS float64 `json:"total_duration_ms"`
-	Attempts    int     `json:"attempts"`
-	CheckedAt   string  `json:"checked_at"`
-	Error       string  `json:"error,omitempty"`
+	Attempts        int     `json:"attempts"`
+	CheckedAt       string  `json:"checked_at"`
+	Error           string  `json:"error,omitempty"`
 }
 
 func WriteJSON(w io.Writer, summary stats.Summary, results []*probe.Result) error {

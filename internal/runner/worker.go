@@ -8,16 +8,16 @@ import (
 )
 
 type Job struct {
-	URL    string
+	URL     string
 	Retries int
 }
 
 type Worker struct {
-	id       int
-	probe    *probe.Probe
-	jobs     <-chan Job
-	results  chan<- *probe.Result
-	wg       *sync.WaitGroup
+	id      int
+	probe   *probe.Probe
+	jobs    <-chan Job
+	results chan<- *probe.Result
+	wg      *sync.WaitGroup
 }
 
 func NewWorker(id int, p *probe.Probe, jobs <-chan Job, results chan<- *probe.Result, wg *sync.WaitGroup) *Worker {

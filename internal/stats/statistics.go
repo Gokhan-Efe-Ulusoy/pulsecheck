@@ -7,15 +7,15 @@ import (
 )
 
 type Summary struct {
-	Total           int
-	Healthy         int
-	HTTPErrors      int
-	Unreachable     int
-	AverageLatency  float64
-	MinLatency      float64
-	MaxLatency      float64
-	P50Latency      float64
-	P95Latency      float64
+	Total          int
+	Healthy        int
+	HTTPErrors     int
+	Unreachable    int
+	AverageLatency float64
+	MinLatency     float64
+	MaxLatency     float64
+	P50Latency     float64
+	P95Latency     float64
 }
 
 func CalculateSummary(results []*probe.Result) Summary {

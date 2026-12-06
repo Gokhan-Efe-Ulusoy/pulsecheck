@@ -52,15 +52,15 @@ func TestWriteTable(t *testing.T) {
 
 func TestWriteJSON(t *testing.T) {
 	summary := stats.Summary{
-		Total:           2,
-		Healthy:         1,
-		HTTPErrors:      1,
-		Unreachable:     0,
-		AverageLatency:  120.5,
-		MinLatency:      100.0,
-		MaxLatency:      141.0,
-		P50Latency:      120.5,
-		P95Latency:      138.0,
+		Total:          2,
+		Healthy:        1,
+		HTTPErrors:     1,
+		Unreachable:    0,
+		AverageLatency: 120.5,
+		MinLatency:     100.0,
+		MaxLatency:     141.0,
+		P50Latency:     120.5,
+		P95Latency:     138.0,
 	}
 
 	results := []*probe.Result{

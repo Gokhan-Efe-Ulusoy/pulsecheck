@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -35,7 +34,6 @@ func TestPool_ConcurrencyLimit(t *testing.T) {
 	pool := NewPool(numWorkers, 5*time.Second, 0)
 	pool.Start()
 
-	ctx := context.Background()
 	for i := 0; i < numJobs; i++ {
 		pool.Submit(server.URL, 0)
 	}
@@ -65,7 +63,6 @@ func TestPool_ResultsCollected(t *testing.T) {
 	pool := NewPool(numWorkers, 5*time.Second, 0)
 	pool.Start()
 
-	ctx := context.Background()
 	for i := 0; i < numJobs; i++ {
 		pool.Submit(server.URL, 0)
 	}
@@ -95,7 +92,6 @@ func TestPool_Cancel(t *testing.T) {
 	pool := NewPool(2, 5*time.Second, 0)
 	pool.Start()
 
-	ctx := context.Background()
 	pool.Submit(server.URL, 0)
 	pool.Submit(server.URL, 0)
 

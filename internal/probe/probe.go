@@ -67,7 +67,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 				URL:             url,
 				Status:          StatusUnreachable,
 				LatencyMS:       0,
-				TotalDurationMS: time.Since(startTotal).Milliseconds(),
+				TotalDurationMS: float64(time.Since(startTotal).Milliseconds()),
 				Attempts:        attempt - 1,
 				CheckedAt:       time.Now(),
 				Error:           ctx.Err().Error(),
@@ -79,13 +79,13 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		lastResult = result
 
 		if result.Status == StatusUp {
-			result.TotalDurationMS = time.Since(startTotal).Milliseconds()
+			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
 			result.Attempts = attempt
 			return result
 		}
 
 		if !shouldRetry(result) || attempt >= retries+1 {
-			result.TotalDurationMS = time.Since(startTotal).Milliseconds()
+			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
 			result.Attempts = attempt
 			return result
 		}
@@ -95,7 +95,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			result.TotalDurationMS = time.Since(startTotal).Milliseconds()
+			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
 			result.Attempts = attempt
 			result.Error = ctx.Err().Error()
 			return result
@@ -103,7 +103,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		}
 	}
 
-	lastResult.TotalDurationMS = time.Since(startTotal).Milliseconds()
+	lastResult.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
 	return lastResult
 }
 
@@ -111,12 +111,12 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int) *Result {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return &Result{
-			URL:        url,
-			Status:     StatusUnreachable,
-			LatencyMS:  0,
-			Attempts:   attempt,
-			CheckedAt:  time.Now(),
-			Error:      err.Error(),
+			URL:       url,
+			Status:    StatusUnreachable,
+			LatencyMS: 0,
+			Attempts:  attempt,
+			CheckedAt: time.Now(),
+			Error:     err.Error(),
 		}
 	}
 
@@ -129,8 +129,10 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int) *Result {
 	if err != nil {
 		return classifyError(url, err, latency, attempt)
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body.LimitReader(1024))
+
+	body := io.LimitReader(resp.Body, 1024)
+	_, _ = io.Copy(io.Discard, body)
+	resp.Body.Close()
 
 	return &Result{
 		URL:        url,
@@ -147,42 +149,42 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 	if errors.As(err, &netErr) {
 		if netErr.Timeout() {
 			return &Result{
-				URL:        url,
-				Status:     StatusUnreachable,
-				LatencyMS:  float64(latency.Microseconds()) / 1000.0,
-				Attempts:   attempt,
-				CheckedAt:  time.Now(),
-				Error:      "timeout",
+				URL:       url,
+				Status:    StatusUnreachable,
+				LatencyMS: float64(latency.Microseconds()) / 1000.0,
+				Attempts:  attempt,
+				CheckedAt: time.Now(),
+				Error:     "timeout",
 			}
 		}
 		return &Result{
-			URL:        url,
-			Status:     StatusUnreachable,
-			LatencyMS:  float64(latency.Microseconds()) / 1000.0,
-			Attempts:   attempt,
-			CheckedAt:  time.Now(),
-			Error:      "connection error: " + err.Error(),
+			URL:       url,
+			Status:    StatusUnreachable,
+			LatencyMS: float64(latency.Microseconds()) / 1000.0,
+			Attempts:  attempt,
+			CheckedAt: time.Now(),
+			Error:     "connection error: " + err.Error(),
 		}
 	}
 
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &Result{
-			URL:        url,
-			Status:     StatusUnreachable,
-			LatencyMS:  float64(latency.Microseconds()) / 1000.0,
-			Attempts:   attempt,
-			CheckedAt:  time.Now(),
-			Error:      err.Error(),
+			URL:       url,
+			Status:    StatusUnreachable,
+			LatencyMS: float64(latency.Microseconds()) / 1000.0,
+			Attempts:  attempt,
+			CheckedAt: time.Now(),
+			Error:     err.Error(),
 		}
 	}
 
 	return &Result{
-		URL:        url,
-		Status:     StatusUnreachable,
-		LatencyMS:  float64(latency.Microseconds()) / 1000.0,
-		Attempts:   attempt,
-		CheckedAt:  time.Now(),
-		Error:      err.Error(),
+		URL:       url,
+		Status:    StatusUnreachable,
+		LatencyMS: float64(latency.Microseconds()) / 1000.0,
+		Attempts:  attempt,
+		CheckedAt: time.Now(),
+		Error:     err.Error(),
 	}
 }
 

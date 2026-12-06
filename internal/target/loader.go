@@ -9,10 +9,10 @@ import (
 )
 
 var (
-	ErrEmptyInput      = errors.New("no valid URLs found in input")
-	ErrInvalidURL      = errors.New("invalid URL format")
+	ErrEmptyInput        = errors.New("no valid URLs found in input")
+	ErrInvalidURL        = errors.New("invalid URL format")
 	ErrUnsupportedScheme = errors.New("only HTTP and HTTPS schemes are supported")
-	ErrMissingHost     = errors.New("URL must have a host")
+	ErrMissingHost       = errors.New("URL must have a host")
 )
 
 type Loader struct {
@@ -66,10 +66,16 @@ func (v *Validator) Validate(rawURL string) error {
 		return ErrInvalidURL
 	}
 
+	// Check for scheme first - must be present and be http or https
+	if parsed.Scheme == "" {
+		return ErrInvalidURL
+	}
+
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return ErrUnsupportedScheme
 	}
 
+	// Check for host
 	if parsed.Host == "" {
 		return ErrMissingHost
 	}

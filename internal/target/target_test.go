@@ -7,10 +7,10 @@ import (
 
 func TestLoader_LoadFromFile(t *testing.T) {
 	tests := []struct {
-		name       string
-		input      string
-		wantURLs   []string
-		wantErr    bool
+		name        string
+		input       string
+		wantURLs    []string
+		wantErr     bool
 		errContains string
 	}{
 		{
@@ -35,29 +35,29 @@ https://github.com
 
 # Comment 2
 `,
-			wantURLs: nil,
-			wantErr: true,
+			wantURLs:    nil,
+			wantErr:     true,
 			errContains: "no valid URLs found",
 		},
 		{
-			name: "invalid URL format",
-			input: `not-a-url`,
-			wantURLs: nil,
-			wantErr: true,
+			name:        "invalid URL format",
+			input:       `not-a-url`,
+			wantURLs:    nil,
+			wantErr:     true,
 			errContains: "invalid URL format",
 		},
 		{
-			name: "unsupported scheme",
-			input: `ftp://example.com`,
-			wantURLs: nil,
-			wantErr: true,
+			name:        "unsupported scheme",
+			input:       `ftp://example.com`,
+			wantURLs:    nil,
+			wantErr:     true,
 			errContains: "only HTTP and HTTPS schemes are supported",
 		},
 		{
-			name: "missing host",
-			input: `https://`,
-			wantURLs: nil,
-			wantErr: true,
+			name:        "missing host",
+			input:       `https://`,
+			wantURLs:    nil,
+			wantErr:     true,
 			errContains: "URL must have a host",
 		},
 		{
@@ -71,16 +71,16 @@ https://google.com   `,
 			wantErr: false,
 		},
 		{
-			name: "http scheme valid",
-			input: `http://example.com`,
+			name:     "http scheme valid",
+			input:    `http://example.com`,
 			wantURLs: []string{"http://example.com"},
-			wantErr: false,
+			wantErr:  false,
 		},
 		{
-			name: "https scheme valid",
-			input: `https://example.com`,
+			name:     "https scheme valid",
+			input:    `https://example.com`,
 			wantURLs: []string{"https://example.com"},
-			wantErr: false,
+			wantErr:  false,
 		},
 	}
 
@@ -118,9 +118,9 @@ func TestValidator_Validate(t *testing.T) {
 	validator := NewValidator()
 
 	tests := []struct {
-		name       string
-		url        string
-		wantErr    bool
+		name        string
+		url         string
+		wantErr     bool
 		errContains string
 	}{
 		{"valid https", "https://example.com", false, ""},
