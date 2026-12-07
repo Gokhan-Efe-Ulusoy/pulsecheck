@@ -5,11 +5,14 @@ import (
 	"io"
 	"strings"
 
-	"github.com/gokhan/pulsecheck/internal/probe"
-	"github.com/gokhan/pulsecheck/internal/stats"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/stats"
 )
 
-func WriteTable(w io.Writer, summary stats.Summary, results []*probe.Result) {
+// WriteTable writes the human-readable terminal report. It returns the first
+// write error so callers can surface output failures instead of silently
+// discarding a partial report.
+func WriteTable(w io.Writer, summary stats.Summary, results []*probe.Result) error {
 	const (
 		boxTopLeft     = "╔"
 		boxTopRight    = "╗"
@@ -21,37 +24,49 @@ func WriteTable(w io.Writer, summary stats.Summary, results []*probe.Result) {
 		boxTRight      = "╣"
 	)
 
+	var writeErr error
+	write := func(format string, args ...any) {
+		if writeErr != nil {
+			return
+		}
+		_, writeErr = fmt.Fprintf(w, format, args...)
+	}
+
 	width := 44
 	horizontal := strings.Repeat(boxHorizontal, width)
 
-	fmt.Fprintf(w, "%s%s%s\n", boxTopLeft, horizontal, boxTopRight)
-	fmt.Fprintf(w, "%s %-*s %s\n", boxVertical, width-1, " PULSECHECK REPORT", boxVertical)
-	fmt.Fprintf(w, "%s%s%s\n", boxTLeft, horizontal, boxTRight)
-	fmt.Fprintf(w, "%s Total Targets:  %-27d %s\n", boxVertical, summary.Total, boxVertical)
-	fmt.Fprintf(w, "%s Healthy:        %-27d %s\n", boxVertical, summary.Healthy, boxVertical)
-	fmt.Fprintf(w, "%s HTTP Errors:    %-27d %s\n", boxVertical, summary.HTTPErrors, boxVertical)
-	fmt.Fprintf(w, "%s Unreachable:    %-27d %s\n", boxVertical, summary.Unreachable, boxVertical)
-	fmt.Fprintf(w, "%s                 %-27s %s\n", boxVertical, "", boxVertical)
-	fmt.Fprintf(w, "%s Average Latency:  %-25.2f ms %s\n", boxVertical, summary.AverageLatency, boxVertical)
-	fmt.Fprintf(w, "%s Minimum Latency:  %-25.2f ms %s\n", boxVertical, summary.MinLatency, boxVertical)
-	fmt.Fprintf(w, "%s Maximum Latency:  %-25.2f ms %s\n", boxVertical, summary.MaxLatency, boxVertical)
-	fmt.Fprintf(w, "%s P50 Latency:      %-25.2f ms %s\n", boxVertical, summary.P50Latency, boxVertical)
-	fmt.Fprintf(w, "%s P95 Latency:      %-25.2f ms %s\n", boxVertical, summary.P95Latency, boxVertical)
-	fmt.Fprintf(w, "%s%s%s\n", boxBottomLeft, horizontal, boxBottomRight)
-	fmt.Fprintln(w)
+	write("%s%s%s\n", boxTopLeft, horizontal, boxTopRight)
+	write("%s %-*s %s\n", boxVertical, width-1, " PULSECHECK REPORT", boxVertical)
+	write("%s%s%s\n", boxTLeft, horizontal, boxTRight)
+	write("%s Total Targets:  %-27d %s\n", boxVertical, summary.Total, boxVertical)
+	write("%s Healthy:        %-27d %s\n", boxVertical, summary.Healthy, boxVertical)
+	write("%s HTTP Errors:    %-27d %s\n", boxVertical, summary.HTTPErrors, boxVertical)
+	write("%s Unreachable:    %-27d %s\n", boxVertical, summary.Unreachable, boxVertical)
+	write("%s                 %-27s %s\n", boxVertical, "", boxVertical)
+	write("%s Average Latency:  %-25.2f ms %s\n", boxVertical, summary.AverageLatency, boxVertical)
+	write("%s Minimum Latency:  %-25.2f ms %s\n", boxVertical, summary.MinLatency, boxVertical)
+	write("%s Maximum Latency:  %-25.2f ms %s\n", boxVertical, summary.MaxLatency, boxVertical)
+	write("%s P50 Latency:      %-25.2f ms %s\n", boxVertical, summary.P50Latency, boxVertical)
+	write("%s P75 Latency:      %-25.2f ms %s\n", boxVertical, summary.P75Latency, boxVertical)
+	write("%s P90 Latency:      %-25.2f ms %s\n", boxVertical, summary.P90Latency, boxVertical)
+	write("%s P95 Latency:      %-25.2f ms %s\n", boxVertical, summary.P95Latency, boxVertical)
+	write("%s%s%s\n", boxBottomLeft, horizontal, boxBottomRight)
+	write("\n")
 
 	if len(results) > 0 {
-		fmt.Fprintln(w, "TARGET                 STATUS       LATENCY")
-		fmt.Fprintln(w, strings.Repeat("-", 50))
+		write("TARGET                 STATUS       LATENCY\n")
+		write("%s\n", strings.Repeat("-", 50))
 
 		for _, r := range results {
 			target := truncate(extractHost(r.URL), 20)
 			status := padRight(r.Status, 12)
 			latency := formatLatency(r.LatencyMS, r.Status)
 
-			fmt.Fprintf(w, "%-20s %s %s\n", target, status, latency)
+			write("%-20s %s %s\n", target, status, latency)
 		}
 	}
+
+	return writeErr
 }
 
 func extractHost(url string) string {

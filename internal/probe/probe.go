@@ -57,6 +57,10 @@ func NewProbe(timeout time.Duration) *Probe {
 }
 
 func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
+	if retries < 0 {
+		retries = 0
+	}
+
 	startTotal := time.Now()
 	var lastResult *Result
 
@@ -67,7 +71,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 				URL:             url,
 				Status:          StatusUnreachable,
 				LatencyMS:       0,
-				TotalDurationMS: float64(time.Since(startTotal).Milliseconds()),
+				TotalDurationMS: millis(time.Since(startTotal)),
 				Attempts:        attempt - 1,
 				CheckedAt:       time.Now(),
 				Error:           ctx.Err().Error(),
@@ -79,13 +83,13 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		lastResult = result
 
 		if result.Status == StatusUp {
-			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
+			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
 			return result
 		}
 
 		if !shouldRetry(result) || attempt >= retries+1 {
-			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
+			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
 			return result
 		}
@@ -95,7 +99,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			result.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
+			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
 			result.Error = ctx.Err().Error()
 			return result
@@ -103,7 +107,7 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 		}
 	}
 
-	lastResult.TotalDurationMS = float64(time.Since(startTotal).Milliseconds())
+	lastResult.TotalDurationMS = millis(time.Since(startTotal))
 	return lastResult
 }
 
@@ -130,6 +134,23 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int) *Result {
 		return classifyError(url, err, latency, attempt)
 	}
 
+	// Drain at most 1 KiB of the response body, then close it.
+	//
+	// Only the status code and header latency matter for a probe, so payloads
+	// are not retained. The cap bounds work and memory per request.
+	//
+	// Connection reuse: net/http returns a connection to the idle pool only
+	// when the body has been read to EOF and closed. Bodies up to 1 KiB are
+	// fully consumed, so their connections are reused. A larger body is cut
+	// off at 1 KiB, and Close then tears the connection down instead of
+	// reusing it. This is deliberate: it avoids downloading large payloads at
+	// the cost of a new connection for large-body targets.
+	//
+	// Latency: LatencyMS is captured when Do returns, i.e. after response
+	// headers arrive and before this body read. The 1 KiB cap therefore never
+	// inflates a single measurement. Its only latency effect is indirect:
+	// connection reuse for small bodies avoids repeat TCP/TLS handshakes,
+	// while large bodies re-dial and pay that handshake on their next probe.
 	body := io.LimitReader(resp.Body, 1024)
 	_, _ = io.Copy(io.Discard, body)
 	resp.Body.Close()
@@ -138,7 +159,7 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int) *Result {
 		URL:        url,
 		Status:     classifyStatusCode(resp.StatusCode),
 		StatusCode: resp.StatusCode,
-		LatencyMS:  float64(latency.Microseconds()) / 1000.0,
+		LatencyMS:  millis(latency),
 		Attempts:   attempt,
 		CheckedAt:  time.Now(),
 	}
@@ -151,7 +172,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 			return &Result{
 				URL:       url,
 				Status:    StatusUnreachable,
-				LatencyMS: float64(latency.Microseconds()) / 1000.0,
+				LatencyMS: millis(latency),
 				Attempts:  attempt,
 				CheckedAt: time.Now(),
 				Error:     "timeout",
@@ -160,7 +181,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 		return &Result{
 			URL:       url,
 			Status:    StatusUnreachable,
-			LatencyMS: float64(latency.Microseconds()) / 1000.0,
+			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
 			Error:     "connection error: " + err.Error(),
@@ -171,7 +192,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 		return &Result{
 			URL:       url,
 			Status:    StatusUnreachable,
-			LatencyMS: float64(latency.Microseconds()) / 1000.0,
+			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
 			Error:     err.Error(),
@@ -181,11 +202,17 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 	return &Result{
 		URL:       url,
 		Status:    StatusUnreachable,
-		LatencyMS: float64(latency.Microseconds()) / 1000.0,
+		LatencyMS: millis(latency),
 		Attempts:  attempt,
 		CheckedAt: time.Now(),
 		Error:     err.Error(),
 	}
+}
+
+// millis converts a duration to milliseconds as a float64, preserving
+// sub-millisecond precision instead of truncating to whole milliseconds.
+func millis(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
 }
 
 func classifyStatusCode(code int) string {

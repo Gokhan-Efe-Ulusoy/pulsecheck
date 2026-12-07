@@ -2,35 +2,38 @@
 
 A lightweight concurrent HTTP endpoint monitoring tool built with Go. Measure availability, response times, HTTP status codes and latency statistics.
 
+PulseCheck is a local-first developer tool: you give it a list of URLs, it probes them concurrently, and it reports whether they are reachable, what HTTP status they returned, and how their latency is distributed.
+
 ## Features
 
-- **Concurrent checking** - Check multiple URLs simultaneously with configurable worker pool
-- **Latency statistics** - Average, minimum, maximum, P50, and P95 latency percentiles
-- **Smart retry logic** - Automatic retry on transient failures (timeouts, connection errors, 5xx)
-- **Multiple output formats** - Terminal table, JSON, and CSV
-- **Graceful shutdown** - Handles Ctrl+C cleanly, cancels in-flight requests
-- **Zero dependencies** - Uses only Go standard library
-- **Cross-platform** - Works on Windows, Linux, and macOS
+- **Concurrent checking** — probe multiple URLs simultaneously with a bounded worker pool
+- **Latency statistics** — average, minimum, maximum, and P50 / P75 / P90 / P95 percentiles
+- **Smart retry logic** — automatic retry on transient failures (timeouts, connection errors, HTTP 5xx)
+- **Multiple output formats** — terminal table, JSON, and CSV
+- **Graceful shutdown** — the first Ctrl+C cancels in-flight requests through context propagation; a second Ctrl+C force-quits
+- **Deterministic results** — results are reported in the order URLs were submitted
+- **Zero dependencies** — uses only the Go standard library
+- **Cross-platform** — works on Windows, Linux, and macOS
 
 ## Installation
 
 ### From Source
 
 ```bash
-git clone https://github.com/gokhan/pulsecheck
+git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
 cd pulsecheck
 go build -o pulsecheck ./cmd/pulsecheck
 ```
 
-### Download Binary
+### Pre-built binaries
 
-Check the [Releases](https://github.com/gokhan/pulsecheck/releases) page for pre-built binaries.
+No pre-built binaries are published yet; build from source with the command above.
 
 ## Quick Start
 
 Create a file with URLs to check:
 
-```bash
+```text
 # targets.txt
 https://example.com
 https://google.com
@@ -51,9 +54,11 @@ Run PulseCheck:
 | `-input` | *(required)* | Path to file containing URLs to check |
 | `-workers` | `10` | Number of concurrent workers |
 | `-timeout` | `5s` | HTTP request timeout per attempt |
-| `-retries` | `1` | Number of retry attempts on failure |
+| `-retries` | `1` | Number of retry attempts on failure (in addition to the first attempt) |
 | `-format` | `table` | Output format: `table`, `json`, `csv` |
 | `-output` | `stdout` | Output file path (use `stdout` for terminal) |
+
+The input file is read line by line. Blank lines and lines beginning with `#` are ignored. Every other line must be a valid `http` or `https` URL; the first invalid line aborts the run with a descriptive error.
 
 ## Usage
 
@@ -84,7 +89,9 @@ pulsecheck -input targets.txt -output report.txt
 
 ### Table Format (Default)
 
-```
+The values below are illustrative, not a real measurement.
+
+```text
 ╔══════════════════════════════════════════════════════════════╗
 ║                      PULSECHECK REPORT                       ║
 ╠══════════════════════════════════════════════════════════════╣
@@ -92,11 +99,13 @@ pulsecheck -input targets.txt -output report.txt
 ║ Healthy:                4                                    ║
 ║ HTTP Errors:            1                                    ║
 ║ Unreachable:            1                                    ║
-║                                                            ║
+║                                                              ║
 ║ Average Latency:        142.50 ms                            ║
 ║ Minimum Latency:        31.20 ms                             ║
 ║ Maximum Latency:        850.40 ms                            ║
 ║ P50 Latency:            98.30 ms                             ║
+║ P75 Latency:            130.00 ms                            ║
+║ P90 Latency:            200.00 ms                            ║
 ║ P95 Latency:            850.40 ms                            ║
 ╚══════════════════════════════════════════════════════════════╝
 
@@ -123,6 +132,8 @@ invalid.example        UNREACHABLE  N/A
     "min_latency_ms": 31.2,
     "max_latency_ms": 850.4,
     "p50_latency_ms": 98.3,
+    "p75_latency_ms": 130,
+    "p90_latency_ms": 200,
     "p95_latency_ms": 850.4
   },
   "results": [
@@ -133,18 +144,21 @@ invalid.example        UNREACHABLE  N/A
       "latency_ms": 120.4,
       "total_duration_ms": 120.4,
       "attempts": 1,
-      "checked_at": "2024-01-15T10:30:45Z",
-      "error": ""
+      "checked_at": "2024-01-15T10:30:45Z"
     }
   ]
 }
 ```
 
+### CSV Format
+
+One row per target with the columns `url,status,status_code,latency_ms,total_duration_ms,attempts,checked_at,error`. `status_code` is empty when no HTTP response was received (UNREACHABLE). Numeric fields use three decimal places.
+
 ## Architecture
 
 PulseCheck follows a clean, modular architecture:
 
-```
+```text
 ┌─────────────┐
 │   CLI Args  │
 └──────┬──────┘
@@ -179,83 +193,123 @@ PulseCheck follows a clean, modular architecture:
 
 ### Components
 
-- **CLI Layer** - Parses command-line arguments
-- **Config Loader** - Validates and holds configuration
-- **Target Loader** - Reads and validates URLs from file
-- **Worker Pool** - Manages bounded concurrency via goroutines and channels
-- **HTTP Probe Engine** - Executes HTTP requests with timeout, retry, and latency measurement
-- **Statistics Engine** - Computes latency percentiles (P50, P95) and aggregates results
-- **Report Generator** - Outputs formatted results (table, JSON, CSV)
+- **CLI Layer** — parses command-line arguments
+- **Config Loader** — validates and holds configuration
+- **Target Loader** — reads and validates URLs from a file
+- **Worker Pool** — bounded concurrency via goroutines and channels
+- **HTTP Probe Engine** — executes requests with timeout, retry, and latency measurement
+- **Statistics Engine** — computes latency percentiles (P50/P75/P90/P95) and aggregates results
+- **Report Generator** — outputs formatted results (table, JSON, CSV)
 
 ## Concurrency Model
 
 PulseCheck uses a **bounded worker pool** pattern:
 
-1. A fixed number of worker goroutines are started (configurable via `-workers`)
-2. URLs are sent to a buffered job channel
-3. Workers pull jobs from the channel, execute HTTP probes, and send results to a result channel
-4. The main goroutine collects results until all jobs complete
-5. Channels are closed properly to prevent leaks
+1. A fixed number of worker goroutines are started (configurable via `-workers`).
+2. A single collector goroutine continuously drains the results channel.
+3. `Submit` sends a job to an **unbuffered** job channel; it blocks until a worker accepts the job.
+4. Workers probe URLs and send results to the collector.
+5. `Shutdown` stops accepting jobs, lets in-flight jobs finish, waits for all workers and the collector, then returns the collected results **in submission order**.
 
 This ensures:
-- Maximum concurrent requests never exceeds `-workers`
-- No unbounded goroutine creation
-- Backpressure naturally applied when job channel fills
-- Efficient resource utilization
+
+- The number of concurrent requests never exceeds `-workers`.
+- No unbounded goroutine creation.
+- Workers never block indefinitely on result delivery (the collector always drains).
+- `Submit` before `Start` returns `runner.ErrPoolNotStarted` instead of blocking.
+- `Submit` after `Shutdown` returns `runner.ErrPoolClosed` instead of panicking.
+- `Shutdown` is idempotent and safe to call concurrently, with or without a prior `Start`.
+- `Start` is idempotent; only the first call starts goroutines.
+- Every job accepted by `Submit` produces exactly one result — even if the run is cancelled. Interrupted probes are reported as `UNREACHABLE`, so accepted jobs are never silently lost.
+
+### Shutdown and cancellation
+
+`main` installs a buffered signal channel rather than relying only on `signal.NotifyContext`:
+
+- The **first** Ctrl+C / SIGTERM cancels the application context. Cancellation propagates through the pool into every HTTP request and retry backoff wait, the partial report is still written, and `app.Run` returns the context error (the process exits with code 130).
+- A **second** Ctrl+C / SIGTERM force-exits immediately with code 130, so a stuck shutdown can always be interrupted without compromising normal graceful shutdown.
+
+Jobs that were already accepted still yield a result (reported as `UNREACHABLE`) when cancellation interrupts them.
 
 ## Performance Metrics
 
 | Metric | Description |
 |--------|-------------|
-| **Latency** | Time from request start to response headers received (per attempt) |
-| **Total Duration** | Wall-clock time from first attempt to final result (includes retries) |
-| **Average Latency** | Mean of successful request latencies |
-| **P50 (Median)** | 50th percentile - half of requests faster, half slower |
-| **P95** | 95th percentile - 95% of requests faster than this value |
+| **Latency** | Time from request start to response headers received (per attempt), in milliseconds with sub-millisecond precision |
+| **Total Duration** | Wall-clock time from the first attempt to the final result, including retry backoff |
+| **Average Latency** | Mean of successful (UP) request latencies |
+| **P50 (Median)** | 50th percentile |
+| **P75 / P90** | 75th and 90th percentiles |
+| **P95** | 95th percentile |
 
-Percentiles use linear interpolation on sorted latency values (nearest-rank method).
+All latency statistics are computed over **successful (UP) results only**; failed and unreachable probes have no meaningful response time.
+
+### Percentile method
+
+Percentiles use **linear interpolation between the two closest ranks** (the R-7 method, also known as Excel `PERCENTILE.INC` and NumPy's default `linear` interpolation). For `n` sorted values and percentile `p`:
+
+```text
+rank  = (p / 100) * (n - 1)
+lower = floor(rank)
+value = sorted[lower] + (rank - lower) * (sorted[lower+1] - sorted[lower])
+```
+
+The same convention is used for every percentile; nearest-rank and interpolation are never mixed.
 
 ## Retry Policy
 
-PulseCheck retries on transient failures:
+PulseCheck retries only idempotent GET requests, and only on transient failures:
 
 | Condition | Retry |
 |-----------|-------|
-| DNS error | ✅ |
-| Connection refused | ✅ |
-| Timeout | ✅ |
-| HTTP 500-599 | ✅ |
-| HTTP 429 (Rate Limited) | ❌ (v0.1) |
-| HTTP 400-499 | ❌ |
-| HTTP 200-399 | ❌ |
+| DNS error | Yes |
+| Connection refused | Yes |
+| Timeout | Yes |
+| HTTP 500–599 | Yes |
+| HTTP 429 (Rate Limited) | No |
+| HTTP 400–499 (other) | No |
+| HTTP 200–399 | No |
 
-Backoff: 200ms × attempt number (200ms, 400ms, 600ms...)
+Backoff is linear: `attempt * 200ms` (200ms before the 2nd attempt, 400ms before the 3rd, and so on). The context is checked before each attempt and during the backoff wait, so cancellation stops retries promptly.
+
+## Status Classification
+
+| Status | Meaning |
+|--------|---------|
+| `UP` | HTTP 2xx or 3xx (the server was reached and answered successfully) |
+| `HTTP_ERROR` | HTTP 4xx or 5xx (the server was reached but returned an error) |
+| `UNREACHABLE` | DNS, connection, TLS, or timeout failure (the server could not be reached) |
+
+A reachable server that returns `404` is reported as `HTTP_ERROR`, not `UP`: reachability and application health are deliberately kept distinct.
 
 ## Testing
 
 ```bash
-# Run all tests
-go test ./...
+# Formatting, vet, build
+gofmt -l .
+go vet ./...
+go build ./...
 
-# Run with race detector
-go test -race ./...
+# Unit and integration tests
+go test -count=1 ./...
 
-# Run specific package tests
-go test ./internal/probe/...
-go test ./internal/runner/...
-go test ./internal/stats/...
-go test ./internal/report/...
+# Race detector (requires cgo and a C compiler)
+go test -race -count=1 -timeout 2m ./...
+
+# Fuzz URL parsing (runs for the given duration)
+go test -run=^$ -fuzz=FuzzValidator_Validate -fuzztime=30s ./internal/target
 ```
 
 ## Limitations
 
-- **GET requests only** - Only supports HTTP GET method
-- **No authentication** - Cannot send custom headers or auth tokens
-- **No periodic monitoring** - Single-run tool, not a daemon
-- **No persistence** - Results not stored between runs
-- **Redirect limit** - Maximum 10 redirects followed
+- **GET requests only** — only the HTTP GET method is supported
+- **No authentication** — custom headers and auth tokens are not supported
+- **No periodic monitoring** — single-run tool, not a daemon
+- **No persistence** — results are not stored between runs
+- **Redirect limit** — at most 10 redirects are followed
+- **Bounded body read** — at most 1 KiB of each response body is read (enough to allow connection reuse for small responses); larger bodies are not downloaded. Connections for larger bodies are closed instead of reused, and latency is sampled before the body read, so the cap never inflates a single measurement
 
-See [Roadmap](#roadmap) for planned features.
+See [Roadmap](#roadmap) for planned work.
 
 ## Roadmap
 
@@ -278,11 +332,12 @@ See [Roadmap](#roadmap) for planned features.
 5. Open a Pull Request
 
 Please ensure:
-- All tests pass (`go test ./...`)
-- Race detector passes (`go test -race ./...`)
+
 - Code is formatted (`gofmt -w .`)
-- No vet warnings (`go vet ./...`)
+- `go vet ./...` is clean
+- `go test -count=1 ./...` passes
+- `go test -race -count=1 -timeout 2m ./...` passes (where cgo is available)
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License — see [LICENSE](LICENSE) for details.

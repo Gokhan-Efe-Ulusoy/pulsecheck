@@ -2,20 +2,20 @@
 
 ## Overview
 
-PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. The architecture follows Go best practices with a modular package structure.
+PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. It uses only the Go standard library.
 
 ## System Components
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────┐
 │                        cmd/pulsecheck/main.go                   │
-│                         (Entry Point)                           │
+│                  (Entry point + signal handling)                │
 └──────────────────────────┬──────────────────────────────────────┘
-                           │
+                           │  context (cancelled on Ctrl+C)
                            ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                      internal/app/app.go                        │
-│                     (Application Orchestrator)                  │
+│                     (Application orchestrator)                  │
 └──────────┬──────────────┬──────────────┬──────────────┬─────────┘
            │              │              │              │
            ▼              ▼              ▼              ▼
@@ -27,13 +27,13 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
                                                       ▼
                                                ┌────────────┐
                                                │  stats     │
-                                               │ (Percentiles)│
+                                               │(Percentiles)│
                                                └────────────┘
                                                       │
                                                       ▼
                                                ┌────────────┐
                                                │  report    │
-                                               │ (table/JSON/CSV)│
+                                               │(table/JSON/CSV)│
                                                └────────────┘
 ```
 
@@ -45,26 +45,26 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 - Default values
 
 ### `internal/target`
-- Reading URLs from file
-- Skipping comments and empty lines
+- Reading URLs from a file
+- Skipping comments and blank lines
 - URL validation (scheme, host, format)
 
 ### `internal/probe`
-- HTTP client configuration
+- HTTP client configuration and connection reuse
 - Request execution with context
-- Latency measurement
-- Status classification (UP, HTTP_ERROR, UNREACHABLE)
-- Retry logic with exponential backoff
+- Latency measurement (fractional milliseconds)
+- Status classification (`UP`, `HTTP_ERROR`, `UNREACHABLE`)
+- Retry logic with **linear** backoff
 
 ### `internal/runner`
-- Worker pool implementation
-- Job/result channels
-- Bounded concurrency control
-- Graceful shutdown coordination
+- Bounded worker pool
+- Job and result channels
+- Deterministic result ordering
+- Graceful shutdown and hard cancellation
 
 ### `internal/stats`
-- Latency statistics computation
-- Percentile calculation (P50, P95)
+- Latency statistics (average, min, max, P50/P75/P90/P95)
+- Percentile calculation (R-7 linear interpolation)
 - Result aggregation
 
 ### `internal/report`
@@ -74,10 +74,10 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 
 ## Data Flow
 
-```
-URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel
-                                                         │
-                              ┌────────────────────────┘
+```text
+URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel (unbuffered)
+                                                        │
+                              ┌─────────────────────────┘
                               ▼
                     ┌─────────────────┐
                     │  Worker Pool    │
@@ -87,18 +87,12 @@ URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel
                     ┌────────┴────────┐
                     ▼                 ▼
              HTTP Probe          HTTP Probe
-             (attempt 1)         (attempt 1)
                     │                 │
                     ▼                 ▼
-             ┌───────────┐     ┌───────────┐
-             │  Retry?   │     │  Retry?   │
-             └─────┬─────┘     └─────┬─────┘
-                   │                 │
-                   ▼                 ▼
-             Result Channel ◀──── Result Channel
+             Result Channel (unbuffered)
                     │
                     ▼
-           Result Collector
+           Collector goroutine
                     │
                     ▼
            Statistics Engine
@@ -109,40 +103,54 @@ URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel
 
 ## Concurrency Design
 
-### Worker Pool Pattern
+### Worker pool and lifecycle
 
 ```go
-// Pool starts a collector goroutine plus N workers. The collector
-// continuously drains the results channel so that workers are never
-// blocked on an unbuffered send while the caller is still submitting.
+// NewPool derives a cancellable context from the application context, so
+// Ctrl+C (signal.NotifyContext) cancels in-flight probes.
+pool := runner.NewPool(ctx, workers, timeout)
 pool.Start()
 
-// Jobs are submitted to the job channel.
-pool.Submit(url, retries)
+// Submit blocks until a worker accepts the job. It returns ErrPoolClosed
+// (or the context error) instead of panicking once shutdown begins.
+if err := pool.Submit(url, retries); err != nil {
+    // stop submitting
+}
 
-// Shutdown closes the job channel, waits for workers, closes the results
-// channel, waits for the collector, and returns all collected results.
+// Shutdown stops accepting jobs, lets in-flight jobs finish, waits for all
+// workers and the collector, and returns results in submission order.
 results := pool.Shutdown()
 ```
 
-### Key Properties
+### Key properties
 
-1. **Bounded Concurrency** - Exactly `N` workers run simultaneously
-2. **Backpressure** - Job channel blocks when full
-3. **No Goroutine Leaks** - Workers exit when job channel closes
-4. **Context Cancellation** - All workers respect context cancellation
-5. **Race-Free** - Channels provide safe communication
+1. **Bounded concurrency** — exactly `N` workers run simultaneously.
+2. **Collector decoupling** — a collector goroutine always drains the results channel, so workers never block on result delivery while the caller is still submitting.
+3. **No `close(jobs)`** — the job channel is never closed. Workers stop via a `closing` signal (graceful) or context cancellation (hard). This removes the send-on-closed-channel panic for `Submit` after `Shutdown`.
+4. **Idempotent lifecycle** — `Start` starts goroutines only on its first call; `Shutdown` is wrapped in `sync.Once` and repeated or concurrent calls return the same result set.
+5. **No lost jobs** — every job accepted by `Submit` produces exactly one result. Cancellation interrupts the probe but still delivers an `UNREACHABLE` result for that job.
+6. **Deterministic ordering** — each job carries a submission index; results are sorted by that index before being returned.
+7. **Context propagation** — the application context flows from `main` → `app.Run` → `Pool` → `runWorker` → `Probe` → `http.Request`.
 
-### Channel Design
+### Lifecycle contract
 
+- `Start` may be called multiple times; only the first call starts workers and the collector. Calling it after `Shutdown` is a no-op.
+- `Start` must be called before `Submit`. `Submit` before `Start` returns `ErrPoolNotStarted` rather than blocking forever.
+- `Submit` may be called concurrently; it returns `ErrPoolClosed` after shutdown begins.
+- `Shutdown` may be called before `Start`, concurrently, and repeatedly; it is idempotent. A `Cancel` (or cancelled parent) followed by `Shutdown` always stops the workers, closes the results channel, and terminates the collector goroutine.
+- Concurrent `Submit`/`Shutdown` is safe: accepted jobs complete and later `Submit` calls fail cleanly.
+- Cancellation is a separate, explicit policy: accepted jobs still produce results, but their probes are reported as `UNREACHABLE` instead of completed measurements.
+
+### Channel design
+
+```text
+Job channel:    unbuffered  chan Job
+Result channel: unbuffered  chan indexedResult
 ```
-Job Channel (buffered):    chan Job
-Result Channel (unbuffered): chan *Result
-```
 
-- Job channel buffered to allow producer to get ahead slightly
-- Result channel unbuffered for synchronous handoff
-- Both closed exactly once by pool
+- The job channel is unbuffered: `Submit` provides natural backpressure and only returns once a worker has accepted the job.
+- The result channel is unbuffered but always drained by the collector goroutine.
+- The result channel is closed exactly once, after all workers have stopped.
 
 ## Error Handling
 
@@ -150,73 +158,109 @@ Result Channel (unbuffered): chan *Result
 
 | Category | HTTP Codes | Network Errors | Retry |
 |----------|------------|----------------|-------|
-| UP | 2xx, 3xx | - | No |
-| HTTP_ERROR | 4xx, 5xx | - | 5xx only |
-| UNREACHABLE | - | DNS, Timeout, Connection | Yes |
+| UP | 2xx, 3xx | — | No |
+| HTTP_ERROR | 4xx, 5xx | — | 5xx only |
+| UNREACHABLE | — | DNS, timeout, connection, TLS | Yes |
 
-### Retry Strategy
+Reachability and application health are kept distinct: a reachable `404` is `HTTP_ERROR`, not `UP`.
 
-```
+### Retry strategy
+
+```text
 Attempt 1 ──▶ Failure ──▶ Wait 200ms ──▶ Attempt 2 ──▶ Failure ──▶ Wait 400ms ──▶ Attempt 3
 ```
 
-- Linear backoff: `attempt * 200ms`
-- Max retries configurable via `-retries` flag
-- Context checked between retries
+- **Linear** backoff: `attempt * 200ms`.
+- Maximum retries configured via `-retries` (in addition to the first attempt).
+- The context is checked before each attempt and during the backoff wait.
+
+## Statistics Methodology
+
+Latency statistics are computed over successful (`UP`) results only. Percentiles use **linear interpolation between the two closest ranks** (R-7 / Excel `PERCENTILE.INC` / NumPy `linear`):
+
+```text
+rank  = (p / 100) * (n - 1)
+value = sorted[floor(rank)] + (rank - floor(rank)) * (sorted[floor(rank)+1] - sorted[floor(rank)])
+```
+
+The same convention is used for P50, P75, P90, and P95.
 
 ## Testing Strategy
 
-### Unit Tests
+### Unit tests
 - Each package tested in isolation
-- Mock-free where possible (pure functions)
-- Table-driven tests for validation logic
+- Table-driven tests for validation and percentile math
+- Boundary values: empty, single element, even size, duplicates, large datasets
 
-### Integration Tests
+### Integration tests
 - `httptest.Server` for real HTTP interactions
-- Test retry behavior, timeouts, redirects
+- Retry, timeout, redirect, and bounded-body behavior
 - Concurrency verification with atomic counters
+- Start idempotency, shutdown-before-start, draining, duplicate/concurrent shutdown, cancellation-with-results, submit-after-shutdown, submit-before-start, cancel-then-shutdown collector termination, zero-worker clamping, and goroutine lifecycle
+- `cmd/pulsecheck` signal watcher: first signal cancels, second force-exits with 130, and `done` stops the watcher without exiting
+- `app.Run` end-to-end: temporary targets file → real probe → JSON/table/CSV report → counts, status codes, latency, error handling and cancellation
+- Failing writers verify reporting errors are propagated
 
-### Race Detection
-- All tests run with `-race` flag
-- CI enforces race-free execution
+### Fuzz tests
+- `FuzzValidator_Validate` and `FuzzLoader_LoadFromFile` ensure parsing never panics on arbitrary input.
+
+### Race detection
+- CI runs `go test -race -count=1 -timeout 2m ./...`.
 
 ## Security Considerations
 
-- No user input executed as code
-- URL validation prevents SSRF to non-HTTP schemes
-- Redirect limit (10) prevents infinite loops
-- Response body limited to 1KB to prevent memory exhaustion
-- No authentication credentials handled
+- No user input is executed as code.
+- URL validation restricts targets to `http` and `https` schemes and requires a host. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
+- Redirects are limited to 10 to prevent infinite loops.
+- Response bodies are read through a 1 KiB `io.LimitReader` to avoid unbounded downloads.
+
+### 1 KiB response-body limit
+
+Only the status code and header latency are required, so at most 1 KiB of each
+response body is drained and the payload is discarded.
+
+- **Connection reuse.** `net/http` recycles a connection only after the body has
+  been read to EOF and closed. Responses whose body is ≤ 1 KiB are fully
+  consumed and their connections return to the idle pool. A larger body stops
+  at 1 KiB, so `Close` tears that connection down rather than reusing it.
+- **Latency measurement.** `LatencyMS` is sampled when `Do` returns — after the
+  response headers, before the body read — so the cap never inflates one
+  measurement. Its effect is indirect: small-body targets reuse connections and
+  avoid repeat TCP/TLS handshakes, while large-body targets re-dial and pay the
+  handshake on their next probe.
+- **Trade-off.** The cap avoids downloading large payloads and keeps probe cost
+  bounded, at the cost of connection reuse for large-body endpoints.
+
+- No authentication credentials are handled.
 
 ## Performance Characteristics
 
 | Metric | Value |
 |--------|-------|
-| Memory per worker | ~2KB (stack) + HTTP client shared |
 | Max concurrent connections | `-workers` (default 10) |
 | Idle connection pool | 100 connections |
 | Connection keep-alive | 90 seconds |
+| Response body read | ≤ 1 KiB per response |
 
 ## Extensibility Points
 
-1. **Probe Interface** - Can swap HTTP engine for gRPC, WebSocket, etc.
-2. **Report Interface** - Add new output formats (Prometheus, InfluxDB, etc.)
-3. **Retry Policy** - Pluggable retry strategies
-4. **Target Source** - Support for stdin, HTTP APIs, databases
+1. **Probe engine** — could be extended for gRPC or WebSocket targets.
+2. **Report generator** — new output formats (e.g. Prometheus, InfluxDB).
+3. **Retry policy** — pluggable retry strategies.
+4. **Target source** — stdin, HTTP APIs, or databases.
 
 ## Future Architecture Changes
 
-### v0.2 - Periodic Monitoring
+### v0.2 — Periodic monitoring
 - Scheduler component
 - In-memory or SQLite storage
 - Delta reporting
 
-### v0.3 - Distributed
+### v0.3 — Distributed
 - Coordinator/worker separation
-- gRPC communication
 - Centralized result aggregation
 
-### v1.0 - Stability
-- Stable APIs
+### v1.0 — Stability
+- Stable public APIs
 - Comprehensive integration tests
 - Performance benchmarks
