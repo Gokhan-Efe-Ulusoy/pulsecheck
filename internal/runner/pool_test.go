@@ -606,6 +606,10 @@ func TestPool_CancelThenShutdownTerminatesCollector(t *testing.T) {
 		t.Errorf("Repeated Shutdown returned %d results, want %d", len(again), len(results))
 	}
 
+	// Close the test server before checking goroutine counts. Its listener and
+	// connection handlers are test infrastructure, not pool goroutines.
+	server.Close()
+
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		runtime.GC()
