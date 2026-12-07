@@ -1,63 +1,82 @@
-name: CI
+name: PulseCheck CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+
   pull_request:
-    branches: [main]
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pulsecheck-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  quality:
+    name: Quality checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Go
+      - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          # PulseCheck has no external dependencies and therefore no go.sum.
-          # Dependency caching has nothing to key on, so disable it to avoid
-          # cache warnings and pointless cache steps.
           cache: false
 
       - name: Check formatting
+        shell: bash
         run: |
-          test -z "$(gofmt -l .)"
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            echo "Go files need formatting:"
+            echo "$files"
+            exit 1
+          fi
+          echo "All Go files are formatted."
 
-      - name: Vet
+      - name: Run go vet
         run: go vet ./...
 
-      - name: Test
+      - name: Run unit and integration tests
         run: go test -count=1 -timeout 2m ./...
 
-      - name: Test (race)
+      - name: Run race detector
         run: go test -race -count=1 -timeout 2m ./...
 
       - name: Build all packages
         run: go build ./...
 
   build:
+    name: Build CLI
     runs-on: ubuntu-latest
-    needs: test
+    needs: quality
+    timeout-minutes: 5
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Go
+      - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
 
-      - name: Build all packages
-        run: go build ./...
-
-      - name: Build binary
+      - name: Build PulseCheck
         run: go build -o pulsecheck ./cmd/pulsecheck
 
-      - name: Test binary
-        run: ./pulsecheck -h 2>&1 | head -20
+      - name: Smoke test CLI
+        run: |
+          ./pulsecheck -h > pulsecheck-help.txt 2>&1
+          head -20 pulsecheck-help.txt
