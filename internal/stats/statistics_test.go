@@ -1,9 +1,10 @@
 package stats
 
 import (
+	"math"
 	"testing"
 
-	"github.com/gokhan/pulsecheck/internal/probe"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
 func TestCalculateSummary_Empty(t *testing.T) {
@@ -46,6 +47,12 @@ func TestCalculateSummary_AllUp(t *testing.T) {
 	}
 	if summary.P50Latency != 200 {
 		t.Errorf("P50Latency = %f, want 200", summary.P50Latency)
+	}
+	if summary.P75Latency != 250 {
+		t.Errorf("P75Latency = %f, want 250", summary.P75Latency)
+	}
+	if summary.P90Latency != 280 {
+		t.Errorf("P90Latency = %f, want 280", summary.P90Latency)
 	}
 	if summary.P95Latency != 290 {
 		t.Errorf("P95Latency = %f, want 290", summary.P95Latency)
@@ -110,7 +117,10 @@ func TestPercentile(t *testing.T) {
 	}{
 		{"p50 even", []float64{10, 20, 30, 40}, 50, 25},
 		{"p50 odd", []float64{10, 20, 30}, 50, 20},
+		{"p75 even", []float64{10, 20, 30, 40}, 75, 32.5},
+		{"p90 even", []float64{10, 20, 30, 40}, 90, 37},
 		{"p95", []float64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}, 95, 95.5},
+		{"duplicates", []float64{10, 10, 10, 10}, 95, 10},
 		{"single element", []float64{100}, 50, 100},
 		{"single element p95", []float64{100}, 95, 100},
 		{"empty", []float64{}, 50, 0},
@@ -123,5 +133,61 @@ func TestPercentile(t *testing.T) {
 				t.Errorf("percentile(%v, %f) = %f, want %f", tt.data, tt.p, result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestCalculateSummary_Duplicates(t *testing.T) {
+	results := []*probe.Result{
+		{Status: probe.StatusUp, LatencyMS: 10},
+		{Status: probe.StatusUp, LatencyMS: 10},
+		{Status: probe.StatusUp, LatencyMS: 10},
+		{Status: probe.StatusUp, LatencyMS: 10},
+	}
+
+	summary := CalculateSummary(results)
+
+	for name, got := range map[string]float64{
+		"Average": summary.AverageLatency,
+		"Min":     summary.MinLatency,
+		"Max":     summary.MaxLatency,
+		"P50":     summary.P50Latency,
+		"P75":     summary.P75Latency,
+		"P90":     summary.P90Latency,
+		"P95":     summary.P95Latency,
+	} {
+		if got != 10 {
+			t.Errorf("%s = %f, want 10", name, got)
+		}
+	}
+}
+
+func TestCalculateSummary_LargeDataset(t *testing.T) {
+	const n = 1000
+	results := make([]*probe.Result, n)
+	for i := 0; i < n; i++ {
+		results[i] = &probe.Result{Status: probe.StatusUp, LatencyMS: float64(i + 1)}
+	}
+
+	summary := CalculateSummary(results)
+
+	if summary.Total != n || summary.Healthy != n {
+		t.Fatalf("Total=%d Healthy=%d, want %d/%d", summary.Total, summary.Healthy, n, n)
+	}
+
+	const epsilon = 1e-9
+	cases := []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"P50", summary.P50Latency, 500.5},
+		{"P75", summary.P75Latency, 750.25},
+		{"P90", summary.P90Latency, 900.1},
+		{"P95", summary.P95Latency, 950.05},
+	}
+	for _, c := range cases {
+		if math.Abs(c.got-c.want) > epsilon {
+			t.Errorf("%s = %f, want %f", c.name, c.got, c.want)
+		}
 	}
 }

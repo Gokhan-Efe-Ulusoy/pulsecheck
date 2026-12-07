@@ -1,52 +1,44 @@
 package runner
 
 import (
-	"context"
-	"sync"
-
-	"github.com/gokhan/pulsecheck/internal/probe"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
+// Job is a single unit of work: a URL to probe together with its retry budget
+// and its submission index. Index is used to restore deterministic result
+// ordering after concurrent completion.
 type Job struct {
 	URL     string
 	Retries int
+	Index   int
 }
 
-type Worker struct {
-	id      int
-	probe   *probe.Probe
-	jobs    <-chan Job
-	results chan<- *probe.Result
-	wg      *sync.WaitGroup
+// indexedResult pairs a completed probe with the submission index of its job.
+type indexedResult struct {
+	index  int
+	result *probe.Result
 }
 
-func NewWorker(id int, p *probe.Probe, jobs <-chan Job, results chan<- *probe.Result, wg *sync.WaitGroup) *Worker {
-	return &Worker{
-		id:      id,
-		probe:   p,
-		jobs:    jobs,
-		results: results,
-		wg:      wg,
-	}
-}
-
-func (w *Worker) Start(ctx context.Context) {
-	defer w.wg.Done()
+// runWorker executes jobs until the pool is gracefully closed (closing channel)
+// or hard-cancelled (context).
+//
+// A job that was accepted from the channel is always probed and its result is
+// always delivered. The collector goroutine runs until all workers have
+// returned, so this send cannot block forever. This guarantees that an
+// accepted job is never silently lost, even when the context is cancelled: the
+// interrupted probe is reported as UNREACHABLE.
+func (p *Pool) runWorker() {
+	defer p.workerWG.Done()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-p.ctx.Done():
 			return
-		case job, ok := <-w.jobs:
-			if !ok {
-				return
-			}
-			result := w.probe.Check(ctx, job.URL, job.Retries)
-			select {
-			case <-ctx.Done():
-				return
-			case w.results <- result:
-			}
+		case <-p.closing:
+			return
+		case job := <-p.jobs:
+			result := p.probe.Check(p.ctx, job.URL, job.Retries)
+			p.results <- indexedResult{index: job.Index, result: result}
 		}
 	}
 }

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"io"
 
-	"github.com/gokhan/pulsecheck/internal/probe"
-	"github.com/gokhan/pulsecheck/internal/stats"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/stats"
 )
 
 type JSONReport struct {
@@ -22,6 +22,8 @@ type SummaryJSON struct {
 	MinLatencyMS     float64 `json:"min_latency_ms"`
 	MaxLatencyMS     float64 `json:"max_latency_ms"`
 	P50LatencyMS     float64 `json:"p50_latency_ms"`
+	P75LatencyMS     float64 `json:"p75_latency_ms"`
+	P90LatencyMS     float64 `json:"p90_latency_ms"`
 	P95LatencyMS     float64 `json:"p95_latency_ms"`
 }
 
@@ -47,6 +49,8 @@ func WriteJSON(w io.Writer, summary stats.Summary, results []*probe.Result) erro
 			MinLatencyMS:     summary.MinLatency,
 			MaxLatencyMS:     summary.MaxLatency,
 			P50LatencyMS:     summary.P50Latency,
+			P75LatencyMS:     summary.P75Latency,
+			P90LatencyMS:     summary.P90Latency,
 			P95LatencyMS:     summary.P95Latency,
 		},
 		Results: make([]ResultJSON, len(results)),

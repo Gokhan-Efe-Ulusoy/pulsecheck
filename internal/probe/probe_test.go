@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -144,6 +145,102 @@ func TestProbe_Check_Redirect(t *testing.T) {
 	}
 }
 
+func TestProbe_Check_RetryThenSuccess(t *testing.T) {
+	var attempts int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	probe := NewProbe(5 * time.Second)
+	result := probe.Check(context.Background(), server.URL, 1)
+
+	if result.Status != StatusUp {
+		t.Errorf("Expected UP after retry, got %s", result.Status)
+	}
+	if result.Attempts != 2 {
+		t.Errorf("Expected 2 attempts, got %d", result.Attempts)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 2 {
+		t.Errorf("Expected server to see 2 requests, got %d", got)
+	}
+}
+
+func TestProbe_Check_NoRetryOn404(t *testing.T) {
+	var attempts int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	probe := NewProbe(5 * time.Second)
+	result := probe.Check(context.Background(), server.URL, 3)
+
+	if result.Status != StatusHTTPError {
+		t.Errorf("Expected HTTP_ERROR, got %s", result.Status)
+	}
+	if result.Attempts != 1 {
+		t.Errorf("Expected exactly 1 attempt for 404, got %d", result.Attempts)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Errorf("Expected server to see 1 request, got %d", got)
+	}
+}
+
+func TestProbe_Check_ContextTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	// Client timeout is generous; the context deadline must be the binding
+	// constraint and must abort the request (and its retries) promptly.
+	probe := NewProbe(5 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	result := probe.Check(ctx, server.URL, 3)
+	elapsed := time.Since(start)
+
+	if result.Status != StatusUnreachable {
+		t.Errorf("Expected UNREACHABLE on context timeout, got %s", result.Status)
+	}
+	if result.Error == "" {
+		t.Error("Expected a non-empty error on context timeout")
+	}
+	if elapsed > time.Second {
+		t.Errorf("Context timeout did not abort promptly: %s", elapsed)
+	}
+}
+
+func TestProbe_Check_BoundedBody(t *testing.T) {
+	payload := make([]byte, 256*1024)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	probe := NewProbe(5 * time.Second)
+	start := time.Now()
+	result := probe.Check(context.Background(), server.URL, 0)
+	elapsed := time.Since(start)
+
+	if result.Status != StatusUp {
+		t.Errorf("Expected UP, got %s", result.Status)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("Probe did not return promptly for a large body: %s", elapsed)
+	}
+}
+
 func TestClassifyStatusCode(t *testing.T) {
 	tests := []struct {
 		code     int
@@ -195,5 +292,47 @@ func TestShouldRetry(t *testing.T) {
 				t.Errorf("shouldRetry() = %v, want %v", result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestProbe_Check_NegativeRetries(t *testing.T) {
+	var attempts int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	probe := NewProbe(5 * time.Second)
+	result := probe.Check(context.Background(), server.URL, -1)
+
+	if result.Status != StatusHTTPError {
+		t.Errorf("Expected HTTP_ERROR, got %s", result.Status)
+	}
+	if result.Attempts != 1 {
+		t.Errorf("Expected exactly 1 attempt for negative retries, got %d", result.Attempts)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Errorf("Expected server to see exactly 1 request, got %d", got)
+	}
+}
+
+func TestProbe_Check_NegativeRetriesSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	probe := NewProbe(5 * time.Second)
+	result := probe.Check(context.Background(), server.URL, -5)
+
+	if result.Status != StatusUp {
+		t.Errorf("Expected UP, got %s", result.Status)
+	}
+	if result.Attempts != 1 {
+		t.Errorf("Expected exactly 1 attempt for negative retries, got %d", result.Attempts)
+	}
+	if result.LatencyMS <= 0 {
+		t.Errorf("Expected positive latency, got %f", result.LatencyMS)
 	}
 }

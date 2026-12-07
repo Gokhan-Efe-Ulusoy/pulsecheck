@@ -18,6 +18,10 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # PulseCheck has no external dependencies and therefore no go.sum.
+          # Dependency caching has nothing to key on, so disable it to avoid
+          # cache warnings and pointless cache steps.
+          cache: false
 
       - name: Check formatting
         run: |
@@ -27,7 +31,13 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -race -timeout 2m ./...
+        run: go test -count=1 -timeout 2m ./...
+
+      - name: Test (race)
+        run: go test -race -count=1 -timeout 2m ./...
+
+      - name: Build all packages
+        run: go build ./...
 
   build:
     runs-on: ubuntu-latest
@@ -41,8 +51,12 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
-      - name: Build
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Build binary
         run: go build -o pulsecheck ./cmd/pulsecheck
 
       - name: Test binary
