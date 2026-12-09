@@ -53,7 +53,14 @@ archive you downloaded **before** extracting it.
 
 **Linux/macOS:**
 ```bash
-sha256sum -c checksums.txt
+# Verify just the archive you downloaded (recommended). Use shasum on macOS,
+# which does not ship sha256sum.
+grep -F "pulsecheck_vX.Y.Z_linux_amd64.tar.gz" checksums.txt | sha256sum -c -
+grep -F "pulsecheck_vX.Y.Z_darwin_arm64.tar.gz" checksums.txt | shasum -a 256 -c -
+
+# Or verify every archive present in the current directory at once
+# (GNU coreutils only; not available on macOS by default).
+sha256sum --ignore-missing -c checksums.txt
 ```
 
 **Windows (PowerShell):**
