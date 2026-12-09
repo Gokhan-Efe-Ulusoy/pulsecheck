@@ -31,6 +31,13 @@ type Probe struct {
 	client *http.Client
 }
 
+// CloseIdleConnections closes keep-alive connections held by the probe's
+// HTTP transport. Call it after all checks have finished to release transport
+// resources promptly instead of waiting for IdleConnTimeout.
+func (p *Probe) CloseIdleConnections() {
+	p.client.CloseIdleConnections()
+}
+
 func NewProbe(timeout time.Duration) *Probe {
 	return &Probe{
 		client: &http.Client{

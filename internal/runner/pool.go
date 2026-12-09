@@ -185,6 +185,9 @@ func (p *Pool) Shutdown() []*probe.Result {
 			close(p.results)
 			p.collectorWG.Wait()
 		}
+		// All checks have completed; release keep-alive connections retained
+		// by the shared HTTP transport instead of waiting for its idle timeout.
+		p.probe.CloseIdleConnections()
 
 		sort.SliceStable(p.collected, func(i, j int) bool {
 			return p.collected[i].index < p.collected[j].index
