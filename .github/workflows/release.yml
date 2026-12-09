@@ -294,8 +294,12 @@ jobs:
             echo
             echo "### Verification"
             echo
-            echo '```'
-            echo "sha256sum -c checksums.txt"
+            echo '```bash'
+            echo "# Linux"
+            echo 'grep -F "linux_amd64.tar.gz" checksums.txt | sha256sum -c -'
+            echo
+            echo "# macOS (sha256sum is not installed by default)"
+            echo 'grep -F "darwin_arm64.tar.gz" checksums.txt | shasum -a 256 -c -'
             echo '```'
           } > release_notes.md
           cat release_notes.md
