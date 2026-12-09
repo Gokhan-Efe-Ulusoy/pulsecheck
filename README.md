@@ -13,11 +13,68 @@ PulseCheck is a local-first developer tool: you give it a list of URLs, it probe
 - **Graceful shutdown** — the first Ctrl+C cancels in-flight requests through context propagation; a second Ctrl+C force-quits
 - **Deterministic results** — results are reported in the order URLs were submitted
 - **Zero dependencies** — uses only the Go standard library
-- **Cross-platform** — works on Windows, Linux, and macOS
+- **Cross-platform** — works on Windows, Linux, and macOS (amd64 and arm64)
 
 ## Installation
 
+### Pre-built Binaries (Recommended)
+
+Download the latest release for your platform from [GitHub Releases](https://github.com/Gokhan-Efe-Ulusoy/pulsecheck/releases).
+
+| OS | Arch | Artifact |
+|----|------|----------|
+| Linux | amd64 | `pulsecheck_vX.Y.Z_linux_amd64.tar.gz` |
+| Linux | arm64 | `pulsecheck_vX.Y.Z_linux_arm64.tar.gz` |
+| macOS | amd64 | `pulsecheck_vX.Y.Z_darwin_amd64.tar.gz` |
+| macOS | arm64 | `pulsecheck_vX.Y.Z_darwin_arm64.tar.gz` |
+| Windows | amd64 | `pulsecheck_vX.Y.Z_windows_amd64.zip` |
+| Windows | arm64 | `pulsecheck_vX.Y.Z_windows_arm64.zip` |
+
+**Linux/macOS:**
+```bash
+# Example for Linux amd64
+curl -L -o pulsecheck.tar.gz https://github.com/Gokhan-Efe-Ulusoy/pulsecheck/releases/download/vX.Y.Z/pulsecheck_vX.Y.Z_linux_amd64.tar.gz
+tar -xzf pulsecheck.tar.gz
+sudo mv pulsecheck /usr/local/bin/
+```
+
+**Windows (PowerShell):**
+```powershell
+# Example for Windows amd64
+Invoke-WebRequest -Uri "https://github.com/Gokhan-Efe-Ulusoy/pulsecheck/releases/download/vX.Y.Z/pulsecheck_vX.Y.Z_windows_amd64.zip" -OutFile "pulsecheck.zip"
+Expand-Archive -Path "pulsecheck.zip" -DestinationPath "."
+Move-Item -Path "pulsecheck.exe" -Destination "C:\path\in\PATH\pulsecheck.exe"
+```
+
+### Verify Checksums
+
+Each release publishes `checksums.txt` alongside the archives. Verify the
+archive you downloaded **before** extracting it.
+
+**Linux/macOS:**
+```bash
+# Verify just the archive you downloaded (recommended). Use shasum on macOS,
+# which does not ship sha256sum.
+grep -F "pulsecheck_vX.Y.Z_linux_amd64.tar.gz" checksums.txt | sha256sum -c -
+grep -F "pulsecheck_vX.Y.Z_darwin_arm64.tar.gz" checksums.txt | shasum -a 256 -c -
+
+# Or verify every archive present in the current directory at once
+# (GNU coreutils only; not available on macOS by default).
+sha256sum --ignore-missing -c checksums.txt
+```
+
+**Windows (PowerShell):**
+```powershell
+# Compare the downloaded archive against the published checksum.
+$archive  = "pulsecheck_vX.Y.Z_windows_amd64.zip"
+$expected = (Select-String -Path checksums.txt -Pattern ([regex]::Escape($archive))).Line.Split()[0]
+$actual   = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+if ($actual -eq $expected) { "OK" } else { "CHECKSUM MISMATCH" }
+```
+
 ### From Source
+
+Requires Go 1.23 or later.
 
 ```bash
 git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
@@ -25,9 +82,32 @@ cd pulsecheck
 go build -o pulsecheck ./cmd/pulsecheck
 ```
 
-### Pre-built binaries
+### Version Information
 
-No pre-built binaries are published yet; build from source with the command above.
+```bash
+pulsecheck version
+```
+
+Output:
+```
+pulsecheck v1.0.0
+  commit: abc1234
+  date:   2024-01-15T10:30:00Z
+  go:     go1.23.0
+```
+
+Local builds (without `-ldflags`) show `dev` / `unknown` values. The release
+pipeline injects the metadata at compile time:
+
+```bash
+go build -trimpath -buildvcs=false \
+  -ldflags="-s -w -buildid= \
+    -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Version=v1.0.0 \
+    -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Commit=$(git rev-parse --short HEAD) \
+    -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+    -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.GoVersion=$(go env GOVERSION)" \
+  -o pulsecheck ./cmd/pulsecheck
+```
 
 ## Quick Start
 
@@ -300,6 +380,42 @@ go test -race -count=1 -timeout 2m ./...
 go test -run=^$ -fuzz=FuzzValidator_Validate -fuzztime=30s ./internal/target
 ```
 
+## Development Setup
+
+**Prerequisites**
+
+- Go 1.23 or later (the version required by `go.mod`).
+- Optional: a C compiler for `go test -race` (the race detector requires cgo).
+
+PulseCheck has **no module dependencies**, so no `go.sum` exists and no download
+step is required.
+
+```bash
+git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
+cd pulsecheck
+
+go build ./...                      # compile every package
+go build -o pulsecheck ./cmd/pulsecheck
+go test -count=1 ./...              # unit + integration tests
+go test -race -count=1 ./...        # race detector (needs cgo)
+```
+
+**Project layout**
+
+```text
+cmd/pulsecheck/        CLI entry point (flags, signals, version command)
+internal/app/          run orchestration
+internal/config/       flag parsing and validation
+internal/target/       URL loading and validation
+internal/probe/        HTTP probing, retry, latency measurement
+internal/runner/       bounded worker pool
+internal/stats/        percentile and aggregate calculations
+internal/report/       table, JSON and CSV output
+internal/version/      build-time version metadata
+```
+
+Documentation lives in `docs/` (see `docs/architecture.md`).
+
 ## Limitations
 
 - **GET requests only** — only the HTTP GET method is supported
@@ -310,6 +426,37 @@ go test -run=^$ -fuzz=FuzzValidator_Validate -fuzztime=30s ./internal/target
 - **Bounded body read** — at most 1 KiB of each response body is read (enough to allow connection reuse for small responses); larger bodies are not downloaded. Connections for larger bodies are closed instead of reused, and latency is sampled before the body read, so the cap never inflates a single measurement
 
 See [Roadmap](#roadmap) for planned work.
+
+## Supported Platform Matrix
+
+| OS | Architecture | Supported | Notes |
+|----|--------------|-----------|-------|
+| Linux | amd64 | ✅ | Primary CI target |
+| Linux | arm64 | ✅ | Cross-compiled in CI |
+| macOS | amd64 | ✅ | Cross-compiled in CI |
+| macOS | arm64 (Apple Silicon) | ✅ | Cross-compiled in CI |
+| Windows | amd64 | ✅ | Cross-compiled in CI |
+| Windows | arm64 | ✅ | Cross-compiled in CI |
+
+All builds use `CGO_ENABLED=0` for static binaries with no external dependencies.
+
+## Release Process
+
+Releases are automated via GitHub Actions:
+
+1. **Tag a version**: `git tag v1.0.0 && git push origin v1.0.0`
+2. **Workflow triggers**: The `release.yml` workflow runs on `v*` tags
+3. **Quality gates**: All CI checks (fmt, vet, test, race, build) must pass
+4. **Cross-platform build**: 6 targets built in parallel with version metadata injected
+5. **Artifacts created**: Archives (`.tar.gz` / `.zip`), SHA-256 checksums, manifest
+6. **GitHub Release**: Published automatically with all artifacts attached
+
+Release artifacts include:
+- Platform-specific executables
+- `checksums.txt` — SHA-256 for every archive
+- `manifest.json` — Machine-readable release metadata (version, commit, date, Go version, artifact list with checksums)
+
+Pre-release tags (e.g., `v1.0.0-rc.1`) create pre-release GitHub Releases.
 
 ## Roadmap
 

@@ -3,15 +3,28 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/app"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/config"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version"
 )
 
 func main() {
+	// Version reporting is handled before flag parsing so it works with no
+	// other flags. Both the documented "version" command and the conventional
+	// --version / -version flags are accepted.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "--version", "-version":
+			fmt.Println(version.Info())
+			return
+		}
+	}
+
 	cfg := config.ParseFlags()
 
 	ctx, cancel := context.WithCancel(context.Background())

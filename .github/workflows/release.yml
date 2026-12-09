@@ -1,0 +1,321 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Least privilege: read by default; the release job opts into contents: write.
+permissions:
+  contents: read
+
+# Never run two releases for the same tag concurrently.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Reuse the exact CI quality gates instead of duplicating them.
+  ci:
+    name: CI gates
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: ci
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            runs-on: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            runs-on: ubuntu-latest
+          - goos: darwin
+            goarch: amd64
+            runs-on: macos-latest
+          - goos: darwin
+            goarch: arm64
+            runs-on: macos-latest
+          - goos: windows
+            goarch: amd64
+            runs-on: windows-latest
+          - goos: windows
+            goarch: arm64
+            runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Set build metadata
+        id: vars
+        shell: bash
+        run: |
+          # Use the tag verbatim (including the leading "v") so artifact names
+          # match the documented convention: pulsecheck_v1.0.0_linux_amd64.
+          VERSION="${GITHUB_REF_NAME}"
+          COMMIT="${GITHUB_SHA:0:8}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          GOVERSION="$(go env GOVERSION)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "goversion=${GOVERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build binary
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          BINARY="pulsecheck"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            BINARY="pulsecheck.exe"
+          fi
+          LDFLAGS="-s -w -buildid="
+          LDFLAGS="${LDFLAGS} -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Version=${{ steps.vars.outputs.version }}"
+          LDFLAGS="${LDFLAGS} -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Commit=${{ steps.vars.outputs.commit }}"
+          LDFLAGS="${LDFLAGS} -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.Date=${{ steps.vars.outputs.date }}"
+          LDFLAGS="${LDFLAGS} -X github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/version.GoVersion=${{ steps.vars.outputs.goversion }}"
+          # -trimpath and -buildvcs=false keep paths and VCS state out of the
+          # binary; the commit is injected explicitly above.
+          go build -trimpath -buildvcs=false -ldflags="${LDFLAGS}" -o "${BINARY}" ./cmd/pulsecheck
+
+      - name: Verify binary
+        shell: bash
+        run: |
+          BINARY="pulsecheck"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            BINARY="pulsecheck.exe"
+          fi
+
+          # Read build metadata from the binary. This works for every target,
+          # even when the host cannot execute the foreign architecture.
+          go version -m "${BINARY}"
+
+          # Execute only when the target architecture matches the runner, and
+          # assert that the injected metadata actually made it into the binary.
+          case "${{ matrix.goos }}/${{ matrix.goarch }}" in
+            linux/amd64|windows/amd64|darwin/arm64)
+              OUTPUT="$("./${BINARY}" version)"
+              echo "${OUTPUT}"
+              case "${OUTPUT}" in
+                *"${{ steps.vars.outputs.version }}"*) ;;
+                *) echo "ERROR: version metadata missing from binary"; exit 1 ;;
+              esac
+              case "${OUTPUT}" in
+                *"${{ steps.vars.outputs.commit }}"*) ;;
+                *) echo "ERROR: commit metadata missing from binary"; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "Skipping execution: ${{ matrix.goos }}/${{ matrix.goarch }} cannot run on this runner"
+              ;;
+          esac
+
+      # Unix targets: tar is available everywhere. macOS does not ship
+      # sha256sum, so fall back to shasum (Perl) when needed.
+      - name: Package (Unix)
+        if: matrix.goos != 'windows'
+        shell: bash
+        run: |
+          VERSION="${{ steps.vars.outputs.version }}"
+          OS="${{ matrix.goos }}"
+          ARCH="${{ matrix.goarch }}"
+          ARCHIVE="pulsecheck_${VERSION}_${OS}_${ARCH}.tar.gz"
+
+          tar -czf "${ARCHIVE}" pulsecheck
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA256="$(sha256sum "${ARCHIVE}" | awk '{print $1}')"
+          else
+            SHA256="$(shasum -a 256 "${ARCHIVE}" | awk '{print $1}')"
+          fi
+          printf '%s  %s\n' "${SHA256}" "${ARCHIVE}" > "checksums_${OS}_${ARCH}.txt"
+
+          # Flat key=value metadata consumed by the release job. Values contain
+          # no spaces, so sourcing this file is unambiguous.
+          printf '%s\n' \
+            "version=${VERSION}" \
+            "commit=${{ steps.vars.outputs.commit }}" \
+            "date=${{ steps.vars.outputs.date }}" \
+            "go_version=${{ steps.vars.outputs.goversion }}" \
+            "os=${OS}" \
+            "arch=${ARCH}" \
+            "filename=${ARCHIVE}" \
+            "sha256=${SHA256}" \
+            > "meta_${OS}_${ARCH}.txt"
+
+      # Windows targets: use PowerShell, since Git Bash does not bundle zip.
+      # Files are written with LF endings so sha256sum -c works on Linux.
+      - name: Package (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.vars.outputs.version }}"
+          $os = "${{ matrix.goos }}"
+          $arch = "${{ matrix.goarch }}"
+          $archive = "pulsecheck_${version}_${os}_${arch}.zip"
+
+          Compress-Archive -Path "pulsecheck.exe" -DestinationPath $archive -Force
+          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+
+          # Use absolute paths: .NET's current directory can differ from the
+          # PowerShell location. LF endings keep sha256sum -c compatible.
+          $checksumPath = Join-Path (Get-Location).Path "checksums_${os}_${arch}.txt"
+          $checksum = "$sha  $archive`n"
+          [System.IO.File]::WriteAllText($checksumPath, $checksum)
+
+          $meta = @(
+            "version=$version"
+            "commit=${{ steps.vars.outputs.commit }}"
+            "date=${{ steps.vars.outputs.date }}"
+            "go_version=${{ steps.vars.outputs.goversion }}"
+            "os=$os"
+            "arch=$arch"
+            "filename=$archive"
+            "sha256=$sha"
+          ) -join "`n"
+          $metaPath = Join-Path (Get-Location).Path "meta_${os}_${arch}.txt"
+          [System.IO.File]::WriteAllText($metaPath, $meta + "`n")
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pulsecheck_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: |
+            pulsecheck_${{ steps.vars.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.*
+            checksums_${{ matrix.goos }}_${{ matrix.goarch }}.txt
+            meta_${{ matrix.goos }}_${{ matrix.goarch }}.txt
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write is needed to create the release; actions: read is
+      # needed to download the artifacts from the build jobs.
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: pulsecheck_*
+          merge-multiple: true
+
+      - name: Assemble checksums
+        shell: bash
+        run: |
+          cd artifacts
+          cat checksums_*.txt | sort > checksums.txt
+          rm -f checksums_*.txt
+          echo "--- checksums.txt ---"
+          cat checksums.txt
+          echo "--- verifying ---"
+          sha256sum -c checksums.txt
+
+      - name: Create release manifest
+        shell: bash
+        run: |
+          cd artifacts
+          printf '{\n  "version": "%s",\n  "commit": "%s",\n  "artifacts": [\n' \
+            "${{ github.ref_name }}" \
+            "${GITHUB_SHA:0:8}" > manifest.json
+
+          first=true
+          for meta in meta_*.txt; do
+            # shellcheck disable=SC1090
+            . "./${meta}"
+            if [ "${first}" = "true" ]; then
+              first=false
+            else
+              printf ',\n' >> manifest.json
+            fi
+            printf '    {"version": "%s", "commit": "%s", "build_date": "%s", "go_version": "%s", "os": "%s", "arch": "%s", "filename": "%s", "sha256": "%s"}' \
+              "${version}" "${commit}" "${date}" "${go_version}" "${os}" "${arch}" "${filename}" "${sha256}" >> manifest.json
+            rm -f "${meta}"
+          done
+
+          printf '\n  ]\n}\n' >> manifest.json
+          echo "--- manifest.json ---"
+          cat manifest.json
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          PREV_TAG="$(git describe --tags --abbrev=0 'HEAD^' 2>/dev/null || true)"
+          {
+            echo "## PulseCheck ${{ github.ref_name }}"
+            echo
+            echo "### Installation"
+            echo
+            echo "Download the archive for your platform below, verify it with \`checksums.txt\`, and extract the binary."
+            echo
+            echo "- Windows: \`pulsecheck_${{ github.ref_name }}_windows_amd64.zip\`, \`pulsecheck_${{ github.ref_name }}_windows_arm64.zip\`"
+            echo "- Linux: \`pulsecheck_${{ github.ref_name }}_linux_amd64.tar.gz\`, \`pulsecheck_${{ github.ref_name }}_linux_arm64.tar.gz\`"
+            echo "- macOS: \`pulsecheck_${{ github.ref_name }}_darwin_amd64.tar.gz\`, \`pulsecheck_${{ github.ref_name }}_darwin_arm64.tar.gz\`"
+            echo
+            echo "### Usage"
+            echo
+            echo '```bash'
+            echo "pulsecheck -input targets.txt"
+            echo "pulsecheck -input targets.txt -workers 50 -timeout 30s"
+            echo "pulsecheck -input targets.txt -format json"
+            echo "pulsecheck version"
+            echo '```'
+            echo
+            echo "### Changes"
+            echo
+            if [ -n "${PREV_TAG}" ]; then
+              git log --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD"
+            else
+              git log --pretty=format:'- %s (%h)'
+            fi
+            echo
+            echo
+            echo "### Verification"
+            echo
+            echo '```bash'
+            echo "# Linux"
+            echo 'grep -F "linux_amd64.tar.gz" checksums.txt | sha256sum -c -'
+            echo
+            echo "# macOS (sha256sum is not installed by default)"
+            echo 'grep -F "darwin_arm64.tar.gz" checksums.txt | shasum -a 256 -c -'
+            echo '```'
+          } > release_notes.md
+          cat release_notes.md
+
+      - name: Publish release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: PulseCheck ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: |
+            artifacts/pulsecheck_*
+            artifacts/checksums.txt
+            artifacts/manifest.json
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

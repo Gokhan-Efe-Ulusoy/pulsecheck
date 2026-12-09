@@ -72,6 +72,14 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 - JSON serialization
 - CSV export
 
+### `internal/version`
+- Build-time version metadata (`Version`, `Commit`, `Date`, `GoVersion`)
+- Development defaults (`dev` / `unknown`)
+- Formatting for the `pulsecheck version` command
+
+The values are injected with `-ldflags -X` at release time; no network or file
+access is involved.
+
 ## Data Flow
 
 ```text
@@ -248,6 +256,57 @@ response body is drained and the payload is discarded.
 2. **Report generator** — new output formats (e.g. Prometheus, InfluxDB).
 3. **Retry policy** — pluggable retry strategies.
 4. **Target source** — stdin, HTTP APIs, or databases.
+
+## Build and Release Architecture
+
+### Version injection
+
+`internal/version` exposes four string variables with development defaults. The
+release pipeline sets them at link time:
+
+```bash
+go build -trimpath -buildvcs=false \
+  -ldflags="-s -w -buildid= \
+    -X .../internal/version.Version=v1.0.0 \
+    -X .../internal/version.Commit=<sha> \
+    -X .../internal/version.Date=<rfc3339> \
+    -X .../internal/version.GoVersion=<go version>" \
+  ./cmd/pulsecheck
+```
+
+`-trimpath` removes local filesystem paths; `-buildvcs=false` keeps VCS state
+out of the binary because the commit is injected explicitly. Builds are static
+(`CGO_ENABLED=0`) and depend only on the Go standard library.
+
+### Release workflow
+
+`.github/workflows/release.yml` runs on `v*` tags:
+
+1. `ci` — calls the reusable `ci.yml` workflow, so the release cannot publish
+   unless formatting, vet, tests, the race detector, and the build all pass.
+2. `build` — a `fail-fast: false` matrix across six targets:
+   linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64,
+   windows/arm64. Each job builds, inspects the binary with `go version -m`,
+   executes `version` when the target matches the runner, archives, computes a
+   SHA-256, and emits a per-target metadata file.
+3. `release` — downloads every artifact, concatenates checksums, verifies them,
+   merges per-target metadata into `manifest.json`, generates release notes from
+   git history, and publishes the GitHub Release.
+
+Artifact naming is `pulsecheck_<version>_<os>_<arch>` (`.zip` on Windows,
+`.tar.gz` elsewhere). Every release ships the archives, `checksums.txt`, and
+`manifest.json`.
+
+### Security and supply chain
+
+- Workflow permissions are `contents: read` by default; only the release job
+  opts into `contents: write` (plus `actions: read` for artifact downloads).
+- Third-party actions are pinned to commit SHAs.
+- No secrets are exposed beyond the automatic `GITHUB_TOKEN`.
+- Release artifacts are verified against `checksums.txt` before publishing.
+- `fail_on_unmatched_files` prevents publishing a release with missing assets.
+- On targets that can run on their own runner, the binary's reported version
+  and commit are asserted against the tag before packaging.
 
 ## Future Architecture Changes
 
