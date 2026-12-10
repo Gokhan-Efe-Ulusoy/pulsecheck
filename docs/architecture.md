@@ -2,7 +2,7 @@
 
 ## Overview
 
-PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. It uses only the Go standard library.
+PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. It uses the Go standard library plus a small set of pure-Go modules (such as SQLite); no CGO is required.
 
 ## System Components
 
@@ -276,7 +276,7 @@ go build -trimpath -buildvcs=false \
 
 `-trimpath` removes local filesystem paths; `-buildvcs=false` keeps VCS state
 out of the binary because the commit is injected explicitly. Builds are static
-(`CGO_ENABLED=0`) and depend only on the Go standard library.
+(`CGO_ENABLED=0`) and depend only on pure-Go modules and the Go standard library.
 
 ### Release workflow
 

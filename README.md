@@ -12,7 +12,7 @@ PulseCheck is a local-first developer tool: you give it a list of URLs, it probe
 - **Multiple output formats** — terminal table, JSON, and CSV
 - **Graceful shutdown** — the first Ctrl+C cancels in-flight requests through context propagation; a second Ctrl+C force-quits
 - **Deterministic results** — results are reported in the order URLs were submitted
-- **Zero dependencies** — uses only the Go standard library
+- **CGO-free** — pure-Go dependencies; no C compiler is needed to build or run
 - **Cross-platform** — works on Windows, Linux, and macOS (amd64 and arm64)
 
 ## Installation
@@ -74,7 +74,7 @@ if ($actual -eq $expected) { "OK" } else { "CHECKSUM MISMATCH" }
 
 ### From Source
 
-Requires Go 1.23 or later.
+Requires Go 1.26 or later.
 
 ```bash
 git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
@@ -384,11 +384,11 @@ go test -run=^$ -fuzz=FuzzValidator_Validate -fuzztime=30s ./internal/target
 
 **Prerequisites**
 
-- Go 1.23 or later (the version required by `go.mod`).
+- Go 1.26 or later (the version required by `go.mod`).
 - Optional: a C compiler for `go test -race` (the race detector requires cgo).
 
-PulseCheck has **no module dependencies**, so no `go.sum` exists and no download
-step is required.
+Dependencies are pinned in `go.mod` and `go.sum`; the first build downloads
+them. All module dependencies are pure Go.
 
 ```bash
 git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
@@ -412,6 +412,7 @@ internal/runner/       bounded worker pool
 internal/stats/        percentile and aggregate calculations
 internal/report/       table, JSON and CSV output
 internal/version/      build-time version metadata
+internal/monitor/store/ SQLite persistence and migrations
 ```
 
 Documentation lives in `docs/` (see `docs/architecture.md`).
@@ -438,7 +439,8 @@ See [Roadmap](#roadmap) for planned work.
 | Windows | amd64 | ✅ | Cross-compiled in CI |
 | Windows | arm64 | ✅ | Cross-compiled in CI |
 
-All builds use `CGO_ENABLED=0` for static binaries with no external dependencies.
+All builds use `CGO_ENABLED=0` for static binaries; all module dependencies are
+pure Go.
 
 ## Release Process
 

@@ -35,10 +35,8 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          # PulseCheck has no external dependencies and therefore no go.sum.
-          # Dependency caching has nothing to key on, so disable it to avoid
-          # cache warnings and pointless cache steps.
-          cache: false
+          # Cache modules and build output; the key includes go.sum.
+          cache: true
 
       - name: Check formatting
         shell: bash
@@ -77,7 +75,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
 
       - name: Build PulseCheck
         run: go build -o pulsecheck ./cmd/pulsecheck
