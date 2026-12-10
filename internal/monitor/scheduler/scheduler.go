@@ -233,6 +233,9 @@ func (e *entries) Pop() any {
 	return item
 }
 
+// SystemClock returns the real-time clock.
+func SystemClock() Clock { return systemClock{} }
+
 type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }

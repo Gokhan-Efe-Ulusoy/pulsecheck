@@ -1,0 +1,240 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/exec"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/state"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/store"
+)
+
+func newTestConfig(t *testing.T, url string, interval time.Duration, failureThreshold, successThreshold int) *config.Config {
+	t.Helper()
+	return &config.Config{
+		Workers:          2,
+		QueueSize:        4,
+		StateFile:        filepath.Join(t.TempDir(), "pulsecheck.db"),
+		FailureThreshold: failureThreshold,
+		SuccessThreshold: successThreshold,
+		RetentionDays:    30,
+		Monitors: []config.Monitor{{
+			ID:       "api",
+			Name:     "API",
+			URL:      url,
+			Interval: interval,
+			Timeout:  2 * time.Second,
+			Retries:  0,
+			Enabled:  true,
+		}},
+	}
+}
+
+func runApp(t *testing.T, cfg *config.Config, duration time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg, Options{}) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned before cancellation: %v", err)
+	case <-time.After(duration):
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop after cancellation")
+	}
+}
+
+func openDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+	return db
+}
+
+func count(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func loadMonitor(t *testing.T, path string) store.MonitorState {
+	t.Helper()
+	st, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	monitors, err := st.LoadMonitors(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range monitors {
+		if m.ID == "api" {
+			return m
+		}
+	}
+	t.Fatal("monitor api not found")
+	return store.MonitorState{}
+}
+
+func TestRunPersistsChecksAndShutsDownGracefully(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := newTestConfig(t, server.URL, 40*time.Millisecond, 2, 2)
+	runApp(t, cfg, 400*time.Millisecond)
+
+	m := loadMonitor(t, cfg.StateFile)
+	if m.Status != state.Up {
+		t.Errorf("status = %q, want UP", m.Status)
+	}
+	if m.LastCheckedAt.IsZero() {
+		t.Error("LastCheckedAt is zero, want a persisted check")
+	}
+	if m.LastSuccessAt.IsZero() {
+		t.Error("LastSuccessAt is zero")
+	}
+
+	db := openDB(t, cfg.StateFile)
+	if got := count(t, db, `SELECT COUNT(*) FROM check_results`); got < 1 {
+		t.Errorf("check_results = %d, want at least one row persisted before shutdown", got)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM incidents`); got != 0 {
+		t.Errorf("incidents = %d, want 0", got)
+	}
+}
+
+func TestRunOpensAndResolvesIncident(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := newTestConfig(t, server.URL, 40*time.Millisecond, 1, 1)
+
+	runApp(t, cfg, 250*time.Millisecond)
+	m := loadMonitor(t, cfg.StateFile)
+	if m.Status != state.Down {
+		t.Fatalf("status after failures = %q, want DOWN", m.Status)
+	}
+	db := openDB(t, cfg.StateFile)
+	if got := count(t, db, `SELECT COUNT(*) FROM incidents WHERE resolved_at IS NULL`); got != 1 {
+		t.Fatalf("open incidents = %d, want 1", got)
+	}
+
+	failing.Store(false)
+	runApp(t, cfg, 250*time.Millisecond)
+	m = loadMonitor(t, cfg.StateFile)
+	if m.Status != state.Up {
+		t.Fatalf("status after recovery = %q, want UP", m.Status)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM incidents WHERE resolved_at IS NULL`); got != 0 {
+		t.Errorf("open incidents after recovery = %d, want 0", got)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM incidents`); got != 1 {
+		t.Errorf("incident history = %d rows, want 1", got)
+	}
+	var resolution string
+	if err := db.QueryRow(`SELECT resolution FROM incidents`).Scan(&resolution); err != nil {
+		t.Fatal(err)
+	}
+	if resolution != "recovered" {
+		t.Errorf("resolution = %q, want recovered", resolution)
+	}
+}
+
+func TestRunPrunesOldResults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := newTestConfig(t, server.URL, time.Hour, 2, 2)
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncConfig(ctx, cfg.Monitors, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	if err := st.ApplyOutcome(ctx, store.Outcome{
+		Result: exec.Result{
+			MonitorID:      "api",
+			URL:            server.URL,
+			Status:         exec.StatusUp,
+			HTTPStatusCode: http.StatusOK,
+			Attempts:       1,
+			CheckedAt:      old,
+			CompletedAt:    old,
+		},
+		Snapshot: state.Snapshot{Status: state.Up, ConsecutiveSuccesses: 2},
+		Now:      old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runApp(t, cfg, 200*time.Millisecond)
+
+	db := openDB(t, cfg.StateFile)
+	cutoff := time.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+	if got := count(t, db, `SELECT COUNT(*) FROM check_results WHERE checked_at < ?`, cutoff); got != 0 {
+		t.Errorf("old rows remaining = %d, want 0", got)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM monitors`); got != 1 {
+		t.Errorf("monitors = %d, want 1", got)
+	}
+}
+
+func TestRunRequiresConfig(t *testing.T) {
+	if err := Run(context.Background(), nil, Options{}); err == nil {
+		t.Fatal("nil configuration was accepted")
+	}
+}

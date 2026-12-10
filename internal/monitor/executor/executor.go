@@ -152,6 +152,7 @@ func (e *Executor) safeCheck(job exec.Job) (result exec.Result) {
 				URL:         job.URL,
 				Status:      exec.StatusUnreachable,
 				Error:       fmt.Sprintf("panic: %v", recovered),
+				Attempts:    1,
 				CheckedAt:   now,
 				CompletedAt: now,
 				Panic:       true,
