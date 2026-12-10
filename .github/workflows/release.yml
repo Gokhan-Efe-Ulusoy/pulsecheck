@@ -54,7 +54,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
 
       - name: Set build metadata
         id: vars
@@ -134,7 +134,7 @@ jobs:
           ARCH="${{ matrix.goarch }}"
           ARCHIVE="pulsecheck_${VERSION}_${OS}_${ARCH}.tar.gz"
 
-          tar -czf "${ARCHIVE}" pulsecheck
+          tar -czf "${ARCHIVE}" pulsecheck THIRD_PARTY_NOTICES.md
 
           if command -v sha256sum >/dev/null 2>&1; then
             SHA256="$(sha256sum "${ARCHIVE}" | awk '{print $1}')"
@@ -167,7 +167,7 @@ jobs:
           $arch = "${{ matrix.goarch }}"
           $archive = "pulsecheck_${version}_${os}_${arch}.zip"
 
-          Compress-Archive -Path "pulsecheck.exe" -DestinationPath $archive -Force
+          Compress-Archive -Path "pulsecheck.exe", "THIRD_PARTY_NOTICES.md" -DestinationPath $archive -Force
           $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
 
           # Use absolute paths: .NET's current directory can differ from the

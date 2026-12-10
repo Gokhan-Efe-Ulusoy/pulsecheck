@@ -22,6 +22,8 @@ func main() {
 		case "version", "--version", "-version":
 			fmt.Println(version.Info())
 			return
+		case "monitor":
+			os.Exit(runMonitor(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. It uses only the Go standard library.
+PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean separation of concerns, testability, and maintainability in mind. It uses the Go standard library plus a small set of pure-Go modules (such as SQLite); no CGO is required.
 
 ## System Components
 
@@ -80,6 +80,20 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 The values are injected with `-ldflags -X` at release time; no network or file
 access is involved.
 
+### `internal/monitor/*`
+- `config`: strict YAML decoding, defaults, and aggregated validation
+- `store`: SQLite persistence, embedded migrations, configuration sync,
+  outcome transactions, and retention pruning
+- `state`: pure UP/DOWN/UNKNOWN state machine that returns the next snapshot
+  and any incident event
+- `exec`: shared job and result types
+- `check`: probe adapter that caches one HTTP client per timeout and separates
+  run cancellation from real probe failures
+- `executor`: bounded worker pool with per-monitor overlap rejection
+- `scheduler`: one priority-queue loop that schedules every monitor
+- `app`: opens the database, syncs configuration, starts pruning, and wires
+  the scheduler, executor, probe adapter, and state machine together
+
 ## Data Flow
 
 ```text
@@ -108,6 +122,102 @@ URLs File ──▶ Target Loader ──▶ Valid URLs ──▶ Job Channel (un
                     ▼
            Report Generator
 ```
+
+## Continuous Monitoring
+
+`pulsecheck monitor -config pulsecheck.yaml` runs the same probes continuously
+and persists measurements, state, and incidents in SQLite.
+
+```text
+pulsecheck.yaml ──▶ monitor/config ──▶ validated monitors
+                                              │
+                                              ▼
+                                       monitor/store (SQLite)
+                                     config sync + migrations
+                                              │
+                                              ▼
+                                  monitor/scheduler (one loop)
+                                  priority queue of due checks
+                                              │
+                          Submit(job)         ▼
+                              ┌────────────────────────┐
+                              │  monitor/executor      │
+                              │  bounded queue         │
+                              │  N fixed workers       │
+                              │  per-monitor overlap   │
+                              └───────────┬────────────┘
+                                          │
+                                          ▼
+                                  monitor/check
+                                  probe adapter (per-timeout cache)
+                                          │
+                                          ▼
+                                  monitor/state
+                                  pure state machine
+                                          │
+                                          ▼
+                                  store.ApplyOutcome
+                                  result + state + incident
+                                  in one transaction
+```
+
+### Scheduling and execution
+
+- A single scheduler loop owns a `container/heap` of due times. There is no
+  goroutine or ticker per monitor, so scheduling cost scales with the number of
+  due checks rather than the number of configured monitors.
+- Every monitor runs immediately at startup. The next due time is
+  `CompletedAt + interval` (fixed delay), so a slow endpoint cannot overlap
+  with itself.
+- The executor has a fixed number of workers and a bounded queue. Submitting a
+  check for a monitor that is already queued or running is rejected with
+  `ErrOverlap`; a full queue is rejected with `ErrQueueFull`. The scheduler
+  retries queue-full jobs after a short delay instead of blocking the loop.
+- Each check runs under `context.WithTimeout`. A deadline exceeded is a real
+  probe failure, not a cancellation.
+
+### State and incidents
+
+`monitor/state.Apply` is pure and deterministic. It takes the current snapshot,
+the check outcome, and the configured thresholds, then returns the next
+snapshot plus an optional event:
+
+- A monitor starts as `UNKNOWN`.
+- Consecutive failures at `failure_threshold` move it to `DOWN` and open an
+  incident.
+- Consecutive successes at `success_threshold` move it to `UP` and resolve the
+  open incident. Only `UP` statuses (2xx/3xx) count as success.
+- A URL change resets the monitor to `UNKNOWN`, clears its counters and
+  timestamps, and resolves any open incident with a configuration-change
+  reason. Name, interval, timeout, retry, and enabled changes preserve runtime
+  state.
+- Monitors removed from the YAML file are disabled, never deleted, so their
+  history survives. `enabled: false` likewise pauses a monitor without
+  resetting it.
+
+### Persistence
+
+- Timestamps are stored as INTEGER Unix milliseconds. Text timestamps are not
+  used because RFC3339Nano trimming makes lexical ordering unreliable.
+- SQLite runs in WAL mode with foreign keys, a 5000 ms busy timeout,
+  `synchronous=NORMAL`, and `MaxOpenConns(1)`. A single connection serialises
+  writes from all workers.
+- Migrations are embedded and versioned. Schema constraints include one open
+  incident per monitor and `ON DELETE RESTRICT` for history.
+- Retention deletes only `check_results` older than `retention_days` (default
+  30). Monitor rows and incident history are never pruned.
+- The database is intended for a single monitor process on a local disk.
+  Network shares and OneDrive-synchronised folders can have unreliable locking.
+
+### Shutdown and cancellation
+
+The first interrupt cancels the run context; a second one force-exits. On
+cancellation the scheduler stops accepting new checks, the executor drops
+queued jobs, and in-flight checks finish. Completed non-canceled results are
+persisted before the process exits. A check is marked canceled only when the
+run context was canceled and the probe error matches the context error; a
+probe timeout or network error is always recorded as a failure, and a
+completed successful check is never downgraded.
 
 ## Concurrency Design
 
@@ -276,7 +386,7 @@ go build -trimpath -buildvcs=false \
 
 `-trimpath` removes local filesystem paths; `-buildvcs=false` keeps VCS state
 out of the binary because the commit is injected explicitly. Builds are static
-(`CGO_ENABLED=0`) and depend only on the Go standard library.
+(`CGO_ENABLED=0`) and depend only on pure-Go modules and the Go standard library.
 
 ### Release workflow
 
@@ -310,10 +420,16 @@ Artifact naming is `pulsecheck_<version>_<os>_<arch>` (`.zip` on Windows,
 
 ## Future Architecture Changes
 
-### v0.2 — Periodic monitoring
-- Scheduler component
-- In-memory or SQLite storage
-- Delta reporting
+### Delivered — Periodic monitoring
+- Single-loop scheduler with fixed-delay intervals
+- SQLite storage, configuration sync, and retention
+- State machine and incident history
+- YAML configuration and `pulsecheck monitor`
+
+### Next — Notifications and trends
+- Webhook/Telegram/Discord delivery
+- Per-endpoint latency trend queries
+- HTML dashboard
 
 ### v0.3 — Distributed
 - Coordinator/worker separation

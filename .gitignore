@@ -31,6 +31,11 @@ build/
 *.tar.gz
 *.zip
 
+# Local state
+*.db
+*.db-wal
+*.db-shm
+
 # Local config
 .env
 .env.local

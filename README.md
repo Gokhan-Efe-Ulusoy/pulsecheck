@@ -7,12 +7,13 @@ PulseCheck is a local-first developer tool: you give it a list of URLs, it probe
 ## Features
 
 - **Concurrent checking** — probe multiple URLs simultaneously with a bounded worker pool
+- **Continuous monitoring** — YAML-defined intervals, SQLite history, and automatic incident tracking
 - **Latency statistics** — average, minimum, maximum, and P50 / P75 / P90 / P95 percentiles
 - **Smart retry logic** — automatic retry on transient failures (timeouts, connection errors, HTTP 5xx)
 - **Multiple output formats** — terminal table, JSON, and CSV
 - **Graceful shutdown** — the first Ctrl+C cancels in-flight requests through context propagation; a second Ctrl+C force-quits
 - **Deterministic results** — results are reported in the order URLs were submitted
-- **Zero dependencies** — uses only the Go standard library
+- **CGO-free** — pure-Go dependencies; no C compiler is needed to build or run
 - **Cross-platform** — works on Windows, Linux, and macOS (amd64 and arm64)
 
 ## Installation
@@ -74,7 +75,7 @@ if ($actual -eq $expected) { "OK" } else { "CHECKSUM MISMATCH" }
 
 ### From Source
 
-Requires Go 1.23 or later.
+Requires Go 1.26 or later.
 
 ```bash
 git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
@@ -127,6 +128,20 @@ Run PulseCheck:
 ./pulsecheck -input targets.txt
 ```
 
+### Continuous Monitoring
+
+For long-running checks, copy `pulsecheck.example.yaml`, adjust the monitors,
+and start the daemon:
+
+```bash
+cp pulsecheck.example.yaml pulsecheck.yaml
+./pulsecheck monitor -config pulsecheck.yaml
+```
+
+`monitor` validates the file, reconciles it with `state_file` (SQLite), checks
+every endpoint immediately, and then repeats each check at its interval. The
+first Ctrl+C stops gracefully; a second one force-quits.
+
 ## Configuration
 
 | Flag | Default | Description |
@@ -139,6 +154,56 @@ Run PulseCheck:
 | `-output` | `stdout` | Output file path (use `stdout` for terminal) |
 
 The input file is read line by line. Blank lines and lines beginning with `#` are ignored. Every other line must be a valid `http` or `https` URL; the first invalid line aborts the run with a descriptive error.
+
+### Monitor configuration (YAML)
+
+`pulsecheck monitor` uses a separate YAML file. Decoding is strict: unknown
+fields, duplicate keys, duplicate monitor IDs, multiple documents, and bare
+numbers where durations are expected are rejected.
+
+```yaml
+workers: 10
+queue_size: 100          # default: number of monitors
+state_file: pulsecheck.db
+failure_threshold: 2
+success_threshold: 2
+retention_days: 30
+
+monitors:
+  - id: api-health
+    name: API Health
+    url: https://api.example.com/health
+    interval: 30s
+    timeout: 5s
+    retries: 2
+    enabled: true
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `workers` | `10` | Concurrent checks across all monitors |
+| `queue_size` | number of monitors | Bounded executor queue |
+| `state_file` | `pulsecheck.db` | SQLite path, resolved relative to the config file |
+| `failure_threshold` | `2` | Consecutive failures before a monitor becomes DOWN |
+| `success_threshold` | `2` | Consecutive successes before a monitor becomes UP |
+| `retention_days` | `30` | Prune check results older than this; incidents are never pruned |
+| `monitors[].id` | *(required)* | Stable identity; letters, digits, `.`, `_`, `-` |
+| `monitors[].name` | monitor ID | Display name |
+| `monitors[].url` | *(required)* | `http` or `https` endpoint |
+| `monitors[].interval` | *(required)* | Delay after a check completes before the next one starts |
+| `monitors[].timeout` | *(required)* | Per-attempt HTTP timeout |
+| `monitors[].retries` | `1` | Additional attempts after the first failure |
+| `monitors[].enabled` | `true` | Set to `false` to pause a monitor without deleting its history |
+
+Scheduling uses a fixed delay measured from completion, so a slow endpoint
+never overlaps with itself. Only `UP` (2xx/3xx) counts as success. An incident
+opens when a monitor transitions to DOWN and resolves on DOWN to UP. Changing a
+monitor's URL resets it to UNKNOWN, clears its counters, and resolves any open
+incident as a configuration change; name and interval changes keep runtime
+state. Removing a monitor disables it instead of deleting its rows.
+
+Keep `state_file` on a local disk, and run only one monitor process per state
+file. Check results can be pruned; monitor rows and incident history are kept.
 
 ## Usage
 
@@ -384,11 +449,11 @@ go test -run=^$ -fuzz=FuzzValidator_Validate -fuzztime=30s ./internal/target
 
 **Prerequisites**
 
-- Go 1.23 or later (the version required by `go.mod`).
+- Go 1.26 or later (the version required by `go.mod`).
 - Optional: a C compiler for `go test -race` (the race detector requires cgo).
 
-PulseCheck has **no module dependencies**, so no `go.sum` exists and no download
-step is required.
+Dependencies are pinned in `go.mod` and `go.sum`; the first build downloads
+them. All module dependencies are pure Go.
 
 ```bash
 git clone https://github.com/Gokhan-Efe-Ulusoy/pulsecheck.git
@@ -412,6 +477,15 @@ internal/runner/       bounded worker pool
 internal/stats/        percentile and aggregate calculations
 internal/report/       table, JSON and CSV output
 internal/version/      build-time version metadata
+internal/monitor/
+  config/              strict YAML loading, defaults, validation
+  store/               SQLite persistence, migrations, retention
+  state/               pure UP/DOWN/UNKNOWN state machine
+  exec/                shared check job and result types
+  check/               probe adapter and cancellation classification
+  executor/            bounded worker pool and queue
+  scheduler/           single-loop priority-queue scheduler
+  app/                 monitor process wiring
 ```
 
 Documentation lives in `docs/` (see `docs/architecture.md`).
@@ -420,8 +494,8 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
 
 - **GET requests only** — only the HTTP GET method is supported
 - **No authentication** — custom headers and auth tokens are not supported
-- **No periodic monitoring** — single-run tool, not a daemon
-- **No persistence** — results are not stored between runs
+- **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
+- **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
 - **Redirect limit** — at most 10 redirects are followed
 - **Bounded body read** — at most 1 KiB of each response body is read (enough to allow connection reuse for small responses); larger bodies are not downloaded. Connections for larger bodies are closed instead of reused, and latency is sampled before the body read, so the cap never inflates a single measurement
 
@@ -438,7 +512,8 @@ See [Roadmap](#roadmap) for planned work.
 | Windows | amd64 | ✅ | Cross-compiled in CI |
 | Windows | arm64 | ✅ | Cross-compiled in CI |
 
-All builds use `CGO_ENABLED=0` for static binaries with no external dependencies.
+All builds use `CGO_ENABLED=0` for static binaries; all module dependencies are
+pure Go.
 
 ## Release Process
 
@@ -460,10 +535,10 @@ Pre-release tags (e.g., `v1.0.0-rc.1`) create pre-release GitHub Releases.
 
 ## Roadmap
 
-- [ ] Periodic monitoring with configurable intervals
-- [ ] SQLite storage for historical measurements
+- [x] Periodic monitoring with configurable intervals
+- [x] SQLite storage for historical measurements
+- [x] YAML configuration file
 - [ ] Per-endpoint latency trend graphs
-- [ ] YAML configuration file
 - [ ] Webhook/Telegram/Discord notifications
 - [ ] Custom HTTP headers support
 - [ ] TLS certificate expiration checking
