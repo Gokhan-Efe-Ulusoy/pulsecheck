@@ -18,6 +18,7 @@ Build-only modules that are not linked into release binaries (for example
 | `modernc.org/mathutil` | v1.7.1 | BSD-3-Clause | Copyright (c) 2014 The mathutil Authors. All rights reserved. |
 | `github.com/dustin/go-humanize` | v1.1.0 | BSD-3-Clause | Copyright (c) 2005-2008 Dustin Sallings <dustin@spy.net> |
 | `github.com/mattn/go-isatty` | v0.0.24 | BSD-3-Clause | Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com> |
+| `go.yaml.in/yaml/v3` | v3.0.6 | MIT / Apache-2.0 | Copyright 2011-2016 Canonical Ltd.; portions Copyright (c) 2006 Kirill Simonov |
 | `github.com/ncruces/go-strftime` | v1.1.0 | MIT | Copyright (c) 2022 Nuno Cruces |
 | `github.com/remyoudompheng/bigfft` | v0.0.0-20230129092748-24d4a6f8daec | BSD-3-Clause | Copyright (c) 2012 The Go Authors. All rights reserved. |
 | `golang.org/x/sys` | v0.49.0 | BSD-3-Clause | Copyright 2009 The Go Authors. |
