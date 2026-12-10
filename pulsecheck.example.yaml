@@ -1,0 +1,59 @@
+# PulseCheck continuous monitoring configuration.
+#
+# Copy this file to pulsecheck.yaml, adjust the monitors, then run:
+#
+#   pulsecheck monitor -config pulsecheck.yaml
+#
+# Validate without scheduling any checks:
+#
+#   pulsecheck monitor -config pulsecheck.yaml -validate
+#
+# Decoding is strict: unknown fields, duplicate keys, duplicate monitor IDs,
+# multiple YAML documents, and bare numbers where durations are expected are
+# rejected.
+
+# Concurrent checks across all monitors.
+workers: 10
+
+# Bounded executor queue. Defaults to the number of monitors.
+# queue_size: 100
+
+# SQLite database. Relative paths resolve against this file's directory.
+# Keep it on a local disk and run one monitor process per state file.
+state_file: pulsecheck.db
+
+# Consecutive failures before a monitor becomes DOWN.
+failure_threshold: 2
+
+# Consecutive successes before a monitor becomes UP again.
+success_threshold: 2
+
+# Delete check results older than this many days. Monitor rows and incident
+# history are never pruned.
+retention_days: 30
+
+monitors:
+  - id: api-health
+    name: API Health
+    url: https://api.example.com/health
+    interval: 30s
+    timeout: 5s
+    retries: 2
+    enabled: true
+
+  - id: website
+    name: Public Website
+    url: https://example.com
+    interval: 1m
+    timeout: 10s
+    retries: 1
+
+  # Disabled monitors keep their history and runtime state. Re-enable by
+  # setting enabled: true; removing a monitor from this list disables it
+  # instead of deleting it.
+  - id: staging-api
+    name: Staging API (paused)
+    url: https://staging.example.com/health
+    interval: 30s
+    timeout: 5s
+    enabled: false

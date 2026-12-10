@@ -84,3 +84,29 @@ jobs:
         run: |
           ./pulsecheck -h > pulsecheck-help.txt 2>&1
           head -20 pulsecheck-help.txt
+
+  db-smoke:
+    name: SQLite smoke (${{ matrix.os }})
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Exercises the real pure-Go SQLite driver end to end on each OS:
+      # migrations, config sync, outcome transactions, incidents, retention,
+      # close, and reopen.
+      - name: Run SQLite persistence smoke test
+        run: go test -count=1 -run TestStoreSmoke ./internal/monitor/store
