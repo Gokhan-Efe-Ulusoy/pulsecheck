@@ -53,8 +53,16 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 - HTTP client configuration and connection reuse
 - Request execution with context
 - Latency measurement (fractional milliseconds)
-- Status classification (`UP`, `HTTP_ERROR`, `UNREACHABLE`)
+- Status classification (`UP`, `HTTP_ERROR`, `UNREACHABLE`, `CHECK_FAILED`)
+- Application-level assertions: exact status codes and classes, response headers,
+  and case-sensitive body text
 - Retry logic with **linear** backoff
+
+The assertion model lives in `probe` so the package remains a leaf:
+`Checks` holds `ExpectedStatus []StatusExpectation`, `BodyContains string`, and
+`Headers []HeaderExpectation`. `Check` keeps its original signature and delegates
+with zero assertions; `CheckWith` accepts a `Checks` value. Evaluation order is
+transport → status → headers → body, and the first failure is returned.
 
 ### `internal/runner`
 - Bounded worker pool
@@ -81,14 +89,17 @@ The values are injected with `-ldflags -X` at release time; no network or file
 access is involved.
 
 ### `internal/monitor/*`
-- `config`: strict YAML decoding, defaults, and aggregated validation
+- `config`: strict YAML decoding, defaults, and aggregated validation, including
+  the optional `checks` assertions (integer codes versus quoted status classes)
 - `store`: SQLite persistence, embedded migrations, configuration sync,
   outcome transactions, and retention pruning
 - `state`: pure UP/DOWN/UNKNOWN state machine that returns the next snapshot
   and any incident event
-- `exec`: shared job and result types
-- `check`: probe adapter that caches one HTTP client per timeout and separates
-  run cancellation from real probe failures
+- `exec`: shared job and result types, including the effective `probe.Checks`
+  and the persisted status values
+- `check`: probe adapter that caches one HTTP client per timeout, carries the
+  job's checks into `probe.CheckWith`, and separates run cancellation from real
+  probe failures
 - `executor`: bounded worker pool with per-monitor overlap rejection
 - `scheduler`: one priority-queue loop that schedules every monitor
 - `app`: opens the database, syncs configuration, starts pruning, and wires
@@ -186,11 +197,14 @@ snapshot plus an optional event:
 - Consecutive failures at `failure_threshold` move it to `DOWN` and open an
   incident.
 - Consecutive successes at `success_threshold` move it to `UP` and resolve the
-  open incident. Only `UP` statuses (2xx/3xx) count as success.
+  open incident. Only `UP` statuses count as success (default: 2xx/3xx).
+- `CHECK_FAILED` is an ordinary failure for the state machine: `Status.OK()` is
+  false, it increments failure counters and thresholds, and it participates in
+  incident open/resolve with no second state machine.
 - A URL change resets the monitor to `UNKNOWN`, clears its counters and
   timestamps, and resolves any open incident with a configuration-change
-  reason. Name, interval, timeout, retry, and enabled changes preserve runtime
-  state.
+  reason. Name, interval, timeout, retry, enabled, and checks changes preserve
+  runtime state.
 - Monitors removed from the YAML file are disabled, never deleted, so their
   history survives. `enabled: false` likewise pauses a monitor without
   resetting it.
@@ -203,7 +217,10 @@ snapshot plus an optional event:
   `synchronous=NORMAL`, and `MaxOpenConns(1)`. A single connection serialises
   writes from all workers.
 - Migrations are embedded and versioned. Schema constraints include one open
-  incident per monitor and `ON DELETE RESTRICT` for history.
+  incident per monitor and `ON DELETE RESTRICT` for history. Migration `0002`
+  rebuilds `check_results` in one transaction to permit `CHECK_FAILED`, copying
+  every row and recreating both indexes; foreign keys and existing history are
+  preserved, and no destructive reset occurs.
 - Retention deletes only `check_results` older than `retention_days` (default
   30). Monitor rows and incident history are never pruned.
 - The database is intended for a single monitor process on a local disk.
@@ -276,11 +293,12 @@ Result channel: unbuffered  chan indexedResult
 
 | Category | HTTP Codes | Network Errors | Retry |
 |----------|------------|----------------|-------|
-| UP | 2xx, 3xx | — | No |
-| HTTP_ERROR | 4xx, 5xx | — | 5xx only |
+| UP | 2xx, 3xx (or any configured match) | — | No |
+| HTTP_ERROR | 4xx, 5xx (or unexpected status) | — | 5xx only |
+| CHECK_FAILED | Assertion failure with a passing status | — | No |
 | UNREACHABLE | — | DNS, timeout, connection, TLS | Yes |
 
-Reachability and application health are kept distinct: a reachable `404` is `HTTP_ERROR`, not `UP`.
+Reachability and application health are kept distinct: a reachable `404` is `HTTP_ERROR`, not `UP`. Status expectations override the default 2xx/3xx range; an assertion failure after a passing status is `CHECK_FAILED`, and transport failures stay `UNREACHABLE`.
 
 ### Retry strategy
 
@@ -313,6 +331,19 @@ The same convention is used for P50, P75, P90, and P95.
 ### Integration tests
 - `httptest.Server` for real HTTP interactions
 - Retry, timeout, redirect, and bounded-body behavior
+- Application checks: exact codes and classes, body present/missing/case
+  sensitivity, headers (case-insensitive names, exact values, multiple values,
+  missing), the 64 KiB inspection limit and truncation diagnostic, body closure
+  on every path, cancellation during body inspection, and no retry on
+  `CHECK_FAILED`
+- Config validation: strict YAML errors, empty lists/strings, duplicates,
+  status classes, header names/values, and backward-compatible legacy files
+- Store: `CHECK_FAILED` persistence, migration from the prior schema with rows,
+  indexes, foreign keys, and the AUTOINCREMENT high-water mark preserved,
+  empty-database and repeated migration, rollback after a failed migration, and
+  checks-only configuration changes preserving monitor state
+- Security: a sentinel configured as `body_contains` never appears in probe
+  diagnostics, persisted check results, incident causes, or application logs
 - Concurrency verification with atomic counters
 - Start idempotency, shutdown-before-start, draining, duplicate/concurrent shutdown, cancellation-with-results, submit-after-shutdown, submit-before-start, cancel-then-shutdown collector termination, zero-worker clamping, and goroutine lifecycle
 - `cmd/pulsecheck` signal watcher: first signal cancels, second force-exits with 130, and `done` stops the watcher without exiting
@@ -330,23 +361,34 @@ The same convention is used for P50, P75, P90, and P95.
 - No user input is executed as code.
 - URL validation restricts targets to `http` and `https` schemes and requires a host. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
 - Redirects are limited to 10 to prevent infinite loops.
-- Response bodies are read through a 1 KiB `io.LimitReader` to avoid unbounded downloads.
+- Response bodies are read through a bounded `io.LimitReader`: 1 KiB when no
+  body assertion is configured, and 64 KiB when `body_contains` is set.
+- Raw response bodies, response header values, and configured assertion values
+  are never persisted or copied into diagnostics, so assertions cannot leak
+  response payloads or secrets.
+- Assertion diagnostics identify the failing assertion without echoing the
+  configured `body_contains` literal or expected header value.
 
-### 1 KiB response-body limit
+### Response-body limits
 
-Only the status code and header latency are required, so at most 1 KiB of each
-response body is drained and the payload is discarded.
+Only the status code and headers are required without a body assertion, so at
+most 1 KiB of each response body is drained and the payload is discarded. When
+`body_contains` is configured, at most 64 KiB (65,536 bytes) is inspected; one
+extra byte is read to detect truncation, and only the first 64 KiB is searched.
 
 - **Connection reuse.** `net/http` recycles a connection only after the body has
-  been read to EOF and closed. Responses whose body is ≤ 1 KiB are fully
-  consumed and their connections return to the idle pool. A larger body stops
-  at 1 KiB, so `Close` tears that connection down rather than reusing it.
+  been read to EOF and closed. Responses within the limit are fully consumed and
+  their connections return to the idle pool. A larger body stops at the limit,
+  so `Close` tears that connection down rather than reusing it.
 - **Latency measurement.** `LatencyMS` is sampled when `Do` returns — after the
-  response headers, before the body read — so the cap never inflates one
+  response headers, before the body read — so the limit never inflates one
   measurement. Its effect is indirect: small-body targets reuse connections and
   avoid repeat TCP/TLS handshakes, while large-body targets re-dial and pay the
   handshake on their next probe.
-- **Trade-off.** The cap avoids downloading large payloads and keeps probe cost
+- **Truncation.** If the expected text is absent and more data existed beyond
+  the inspected prefix, the diagnostic explicitly states that the body was
+  truncated and names the 65,536-byte limit.
+- **Trade-off.** The limit avoids downloading large payloads and keeps probe cost
   bounded, at the cost of connection reuse for large-body endpoints.
 
 - No authentication credentials are handled.
@@ -358,7 +400,7 @@ response body is drained and the payload is discarded.
 | Max concurrent connections | `-workers` (default 10) |
 | Idle connection pool | 100 connections |
 | Connection keep-alive | 90 seconds |
-| Response body read | ≤ 1 KiB per response |
+| Response body read | ≤ 1 KiB normally; ≤ 64 KiB with `body_contains` |
 
 ## Extensibility Points
 

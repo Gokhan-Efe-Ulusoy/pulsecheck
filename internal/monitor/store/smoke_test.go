@@ -89,6 +89,19 @@ func TestStoreSmoke(t *testing.T) {
 		t.Fatalf("open incidents = %d, want 1", open)
 	}
 
+	checkFailed := up
+	checkFailed.Status = exec.StatusCheckFailed
+	checkFailed.Error = "response body did not contain the configured expected text"
+	checkFailed.CheckedAt = now.Add(30 * time.Second)
+	checkFailed.CompletedAt = checkFailed.CheckedAt
+	if err := s.ApplyOutcome(ctx, Outcome{
+		Result:   checkFailed,
+		Snapshot: state.Snapshot{Status: state.Down, ConsecutiveFailures: 3},
+		Now:      checkFailed.CompletedAt,
+	}); err != nil {
+		t.Fatalf("ApplyOutcome CHECK_FAILED: %v", err)
+	}
+
 	recovered := up
 	recovered.CheckedAt = now.Add(2 * time.Minute)
 	recovered.CompletedAt = recovered.CheckedAt

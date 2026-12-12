@@ -101,6 +101,7 @@ submitLoop:
 				Timeout:   next.monitor.Timeout,
 				Retries:   next.monitor.Retries,
 				DueAt:     next.due,
+				Checks:    next.monitor.Checks,
 			}
 			switch err := runner.Submit(job); {
 			case err == nil:

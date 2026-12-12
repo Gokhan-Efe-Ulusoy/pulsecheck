@@ -22,11 +22,13 @@ type SyncReport struct {
 // SyncConfig reconciles the database with the YAML configuration.
 //
 // New monitors are inserted as UNKNOWN. Existing monitors keep their runtime
-// state when only the name, interval, timeout, retries, or enabled flag
-// changed. A URL change resets the monitor to UNKNOWN, clears its counters and
-// timestamps, and resolves any open incident as a configuration change.
-// Monitors that disappeared from the configuration are disabled, never
-// deleted, so their history survives.
+// state, counters, timestamps, history, and open incidents when only the name,
+// interval, timeout, retries, enabled flag, or checks changed. Checks are read
+// from YAML on every start and are not stored in the database, so changing them
+// never resets state. A URL change remains the only change that resets the
+// monitor to UNKNOWN, clears its counters and timestamps, and resolves any open
+// incident as a configuration change. Monitors that disappeared from the
+// configuration are disabled, never deleted, so their history survives.
 func (s *Store) SyncConfig(ctx context.Context, monitors []config.Monitor, now time.Time) (SyncReport, error) {
 	var report SyncReport
 	if now.IsZero() {

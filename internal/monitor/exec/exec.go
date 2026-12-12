@@ -5,6 +5,8 @@ package exec
 import (
 	"context"
 	"time"
+
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
 // Status is the outcome of one check.
@@ -15,10 +17,12 @@ const (
 	StatusUp          Status = "UP"
 	StatusHTTPError   Status = "HTTP_ERROR"
 	StatusUnreachable Status = "UNREACHABLE"
+	StatusCheckFailed Status = "CHECK_FAILED"
 )
 
 // OK reports whether the check counts as a success for the state machine.
-// Only a 2xx/3xx response is healthy; 4xx, 5xx, and network errors are not.
+// Only an UP response is healthy; HTTP errors, assertion failures, and
+// network errors are not.
 func (s Status) OK() bool { return s == StatusUp }
 
 // Job is one scheduled check.
@@ -28,6 +32,9 @@ type Job struct {
 	Timeout   time.Duration
 	Retries   int
 	DueAt     time.Time
+	// Checks carries the optional application-level assertions for this
+	// monitor. The zero value performs no additional checks.
+	Checks probe.Checks
 }
 
 // Result is one completed check.
