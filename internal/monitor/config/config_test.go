@@ -330,6 +330,7 @@ func TestValidateMonitorFields(t *testing.T) {
 		{"duplicate id", func(c *Config) { c.Monitors = append(c.Monitors, c.Monitors[0]) }, "duplicates monitors[0].id"},
 		{"unsupported scheme", func(c *Config) { c.Monitors[0].URL = "ftp://example.com/" }, "monitors[0].url"},
 		{"missing host", func(c *Config) { c.Monitors[0].URL = "https://" }, "monitors[0].url"},
+		{"userinfo credentials", func(c *Config) { c.Monitors[0].URL = "https://user:pass@example.com/" }, "must not contain a username or password"},
 		{"zero interval", func(c *Config) { c.Monitors[0].Interval = 0 }, "interval must be greater than zero"},
 		{"negative interval", func(c *Config) { c.Monitors[0].Interval = -time.Second }, "interval must be greater than zero"},
 		{"zero timeout", func(c *Config) { c.Monitors[0].Timeout = 0 }, "timeout must be greater than zero"},
@@ -373,7 +374,7 @@ func TestLoadChecks(t *testing.T) {
     interval: 30s
     timeout: 5s
     checks:
-      expected_status: [200, 201, "3xx"]
+      expected_status: [200, 201, 2xx, "3xx"]
       body_contains: "healthy"
       headers:
         Content-Type: "application/json"
@@ -383,6 +384,7 @@ func TestLoadChecks(t *testing.T) {
 	wantStatus := []probe.StatusExpectation{
 		{Code: 200},
 		{Code: 201},
+		{Class: 2},
 		{Class: 3},
 	}
 	if len(m.Checks.ExpectedStatus) != len(wantStatus) {
@@ -410,6 +412,47 @@ func TestLoadChecks(t *testing.T) {
 	}
 }
 
+func TestLoadStatusExpectationForms(t *testing.T) {
+	allClasses := []probe.StatusExpectation{
+		{Class: 1}, {Class: 2}, {Class: 3}, {Class: 4}, {Class: 5},
+	}
+	tests := []struct {
+		name    string
+		entries string
+		want    []probe.StatusExpectation
+	}{
+		{"unquoted class", "2xx", []probe.StatusExpectation{{Class: 2}}},
+		{"quoted class", `"2xx"`, []probe.StatusExpectation{{Class: 2}}},
+		{"all classes unquoted", "1xx, 2xx, 3xx, 4xx, 5xx", allClasses},
+		{"all classes quoted", `"1xx", "2xx", "3xx", "4xx", "5xx"`, allClasses},
+		{"mixed exact codes and classes", `200, 2xx, "4xx"`, []probe.StatusExpectation{
+			{Code: 200}, {Class: 2}, {Class: 4},
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := loadBody(t, `monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+    checks:
+      expected_status: [`+tt.entries+`]
+`)
+			got := cfg.Monitors[0].Checks.ExpectedStatus
+			if len(got) != len(tt.want) {
+				t.Fatalf("ExpectedStatus = %+v, want %+v", got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("ExpectedStatus[%d] = %+v, want %+v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestLoadLegacyConfigHasNoChecks(t *testing.T) {
 	cfg := loadBody(t, minimalMonitor)
 	if !cfg.Monitors[0].Checks.Empty() {
@@ -432,10 +475,16 @@ func TestLoadRejectsBadChecks(t *testing.T) {
 		{"empty expected_status", "    checks:\n      expected_status: []\n", "must not be empty"},
 		{"status code too low", "    checks:\n      expected_status: [99]\n", "must be an HTTP status code"},
 		{"status code too high", "    checks:\n      expected_status: [600]\n", "must be an HTTP status code"},
-		{"invalid class", "    checks:\n      expected_status: [\"6xx\"]\n", "must be one of"},
+		{"invalid quoted class", "    checks:\n      expected_status: [\"6xx\"]\n", "must be one of"},
+		{"invalid unquoted class", "    checks:\n      expected_status: [6xx]\n", "must be one of"},
+		{"uppercase class", "    checks:\n      expected_status: [2XX]\n", "must be one of"},
+		{"short class", "    checks:\n      expected_status: [2x]\n", "must be one of"},
 		{"quoted number is not a class", "    checks:\n      expected_status: [\"200\"]\n", "must be one of"},
 		{"duplicate exact status", "    checks:\n      expected_status: [200, 200]\n", "duplicate entry"},
-		{"duplicate class", "    checks:\n      expected_status: [\"2xx\", \"2xx\"]\n", "duplicate entry"},
+		{"duplicate quoted class", "    checks:\n      expected_status: [\"2xx\", \"2xx\"]\n", "duplicate entry"},
+		{"duplicate class across quoting", "    checks:\n      expected_status: [2xx, \"2xx\"]\n", "duplicate entry"},
+		{"boolean entry", "    checks:\n      expected_status: [true]\n", "must be an integer status code or a status class"},
+		{"float entry", "    checks:\n      expected_status: [2.5]\n", "must be an integer status code or a status class"},
 		{"expected_status not a list", "    checks:\n      expected_status: 200\n", "must be a list"},
 		{"empty body", "    checks:\n      body_contains: \"\"\n", "body_contains must not be empty"},
 		{"whitespace body", "    checks:\n      body_contains: \"   \"\n", "body_contains must not be empty"},
