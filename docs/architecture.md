@@ -90,7 +90,8 @@ access is involved.
 
 ### `internal/monitor/*`
 - `config`: strict YAML decoding, defaults, and aggregated validation, including
-  the optional `checks` assertions (integer codes versus quoted status classes)
+  the optional `checks` assertions (integer codes and status classes, quoted or
+  unquoted)
 - `store`: SQLite persistence, embedded migrations, configuration sync,
   outcome transactions, and retention pruning
 - `state`: pure UP/DOWN/UNKNOWN state machine that returns the next snapshot
@@ -359,7 +360,8 @@ The same convention is used for P50, P75, P90, and P95.
 ## Security Considerations
 
 - No user input is executed as code.
-- URL validation restricts targets to `http` and `https` schemes and requires a host. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
+- URL validation restricts targets to `http` and `https` schemes, requires a host, and rejects userinfo. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
+- Query strings are supported for monitoring, but transport diagnostics never persist the target URL or its query values; the error category and hostname are retained.
 - Redirects are limited to 10 to prevent infinite loops.
 - Response bodies are read through a bounded `io.LimitReader`: 1 KiB when no
   body assertion is configured, and 64 KiB when `body_contains` is set.
@@ -391,7 +393,7 @@ extra byte is read to detect truncation, and only the first 64 KiB is searched.
 - **Trade-off.** The limit avoids downloading large payloads and keeps probe cost
   bounded, at the cost of connection reuse for large-body endpoints.
 
-- No authentication credentials are handled.
+- No request authentication is supported: URL userinfo is rejected, and no custom request headers or tokens are sent.
 
 ## Performance Characteristics
 

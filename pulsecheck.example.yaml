@@ -43,8 +43,9 @@ monitors:
 
     # Optional application-level assertions. Each check evaluates transport,
     # then status, then headers, then body, and reports the first failure.
-    #   - expected_status: non-empty list of exact codes (100-599) and quoted
-    #     classes ("1xx"-"5xx"). Omit it to keep the default 200-399 success.
+    #   - expected_status: non-empty list of exact codes (100-599) and status
+    #     classes (1xx-5xx), quoted or unquoted. Omit it to keep the default
+    #     200-399 success.
     #   - body_contains: literal, case-sensitive text searched in the first
     #     64 KiB (65536 bytes) of the response body.
     #   - headers: header names (case-insensitive) mapped to exact values;
@@ -52,7 +53,7 @@ monitors:
     # A failed status assertion is HTTP_ERROR; a failed header/body assertion
     # is CHECK_FAILED, which is never retried and counts as a failure.
     checks:
-      expected_status: [200, 201, "2xx"]
+      expected_status: [200, 2xx, "3xx"]
       body_contains: "\"status\":\"healthy\""
       headers:
         Content-Type: "application/json"

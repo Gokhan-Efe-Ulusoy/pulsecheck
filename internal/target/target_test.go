@@ -61,6 +61,13 @@ https://github.com
 			errContains: "URL must have a host",
 		},
 		{
+			name:        "credentials in URL rejected",
+			input:       `https://user:pass@example.com/health`,
+			wantURLs:    nil,
+			wantErr:     true,
+			errContains: "URL must not contain a username or password",
+		},
+		{
 			name: "trailing whitespace trimmed",
 			input: `https://example.com   
 https://google.com   `,
@@ -132,6 +139,9 @@ func TestValidator_Validate(t *testing.T) {
 		{"ftp scheme", "ftp://example.com", true, "only HTTP and HTTPS schemes are supported"},
 		{"missing scheme", "example.com", true, "invalid URL format"},
 		{"missing host", "https://", true, "URL must have a host"},
+		{"userinfo with password", "https://user:pass@example.com/health", true, "URL must not contain a username or password"},
+		{"userinfo without password", "https://user@example.com/health", true, "URL must not contain a username or password"},
+		{"empty userinfo", "https://@example.com/health", true, "URL must not contain a username or password"},
 		{"javascript scheme", "javascript:alert(1)", true, "only HTTP and HTTPS schemes are supported"},
 	}
 

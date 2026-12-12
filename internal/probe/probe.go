@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -189,7 +190,7 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int, checks Che
 			LatencyMS: 0,
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     err.Error(),
+			Error:     transportErrorText(url, err),
 		}
 	}
 
@@ -298,7 +299,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     "connection error: " + err.Error(),
+			Error:     "connection error: " + transportErrorText(url, err),
 		}
 	}
 
@@ -309,7 +310,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     err.Error(),
+			Error:     transportErrorText(url, err),
 		}
 	}
 
@@ -319,8 +320,35 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 		LatencyMS: millis(latency),
 		Attempts:  attempt,
 		CheckedAt: time.Now(),
-		Error:     err.Error(),
+		Error:     transportErrorText(url, err),
 	}
+}
+
+// transportErrorText renders a transport error without echoing the target URL.
+// net/http wraps request failures in a *url.Error whose message includes the
+// full URL, including any query string. Persisted diagnostics keep the
+// underlying cause (category and hostname) but not the URL or its query values.
+func transportErrorText(target string, err error) string {
+	if err == nil {
+		return ""
+	}
+
+	for {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			break
+		}
+		if urlErr.Err == nil {
+			return "network error"
+		}
+		err = urlErr.Err
+	}
+
+	text := err.Error()
+	if parsed, parseErr := url.Parse(target); parseErr == nil && parsed.RawQuery != "" {
+		text = strings.ReplaceAll(text, "?"+parsed.RawQuery, "?redacted")
+	}
+	return text
 }
 
 // millis converts a duration to milliseconds as a float64, preserving

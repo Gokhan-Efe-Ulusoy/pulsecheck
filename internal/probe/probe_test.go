@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -879,4 +881,55 @@ func TestProbe_CheckWith_ContextCancellationDuringBodyInspection(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("probe did not return after cancellation")
 	}
+}
+
+func TestProbe_Check_NetworkErrorOmitsTargetURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	target := server.URL + "/health?token=SECRET_QUERY_VALUE"
+	server.Close()
+
+	result := NewProbe(2*time.Second).CheckWith(context.Background(), target, 0, Checks{})
+	if result.Status != StatusUnreachable {
+		t.Fatalf("Status = %q, want UNREACHABLE", result.Status)
+	}
+	if result.StatusCode != 0 {
+		t.Errorf("StatusCode = %d, want 0", result.StatusCode)
+	}
+	if !strings.Contains(result.Error, "connection error") {
+		t.Errorf("Error = %q, want a connection error", result.Error)
+	}
+	if !strings.Contains(result.Error, "127.0.0.1") {
+		t.Errorf("Error = %q, want the target hostname preserved", result.Error)
+	}
+	if strings.Contains(result.Error, "SECRET_QUERY_VALUE") || strings.Contains(result.Error, "token=") {
+		t.Errorf("Error = %q leaks query values", result.Error)
+	}
+}
+
+func TestTransportErrorText(t *testing.T) {
+	t.Run("url.Error uses underlying cause", func(t *testing.T) {
+		cause := errors.New("stopped after 10 redirects")
+		err := &url.Error{Op: "Get", URL: "https://example.com/health?token=SECRET", Err: cause}
+		if got := transportErrorText("https://example.com/health?token=SECRET", err); got != cause.Error() {
+			t.Errorf("transportErrorText() = %q, want %q", got, cause.Error())
+		}
+	})
+
+	t.Run("plain error redacts the configured query", func(t *testing.T) {
+		target := "https://example.com/health?token=SECRET"
+		err := fmt.Errorf(`parse %q: bad request`, target)
+		got := transportErrorText(target, err)
+		if strings.Contains(got, "SECRET") {
+			t.Errorf("transportErrorText() = %q leaks the query value", got)
+		}
+		if !strings.Contains(got, "?redacted") {
+			t.Errorf("transportErrorText() = %q, want a redaction marker", got)
+		}
+	})
+
+	t.Run("nil error", func(t *testing.T) {
+		if got := transportErrorText("https://example.com/", nil); got != "" {
+			t.Errorf("transportErrorText() = %q, want empty", got)
+		}
+	})
 }

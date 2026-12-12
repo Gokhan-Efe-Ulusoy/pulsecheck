@@ -155,7 +155,7 @@ func (s *statusExpectations) UnmarshalYAML(node *yaml.Node) error {
 			}
 			expectation.Class = class
 		default:
-			return fmt.Errorf("expected_status entry %q must be an integer status code or a quoted class such as \"2xx\"", item.Value)
+			return fmt.Errorf("expected_status entry %q must be an integer status code or a status class such as 2xx", item.Value)
 		}
 
 		key := expectation.String()
@@ -171,7 +171,7 @@ func (s *statusExpectations) UnmarshalYAML(node *yaml.Node) error {
 
 func parseStatusClass(value string) (int, error) {
 	if len(value) != 3 || value[1] != 'x' || value[2] != 'x' || value[0] < '1' || value[0] > '5' {
-		return 0, fmt.Errorf("expected_status class %q must be one of \"1xx\", \"2xx\", \"3xx\", \"4xx\", or \"5xx\"", value)
+		return 0, fmt.Errorf("expected_status class %q must be one of 1xx, 2xx, 3xx, 4xx, or 5xx", value)
 	}
 	return int(value[0] - '0'), nil
 }
