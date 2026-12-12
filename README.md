@@ -195,13 +195,13 @@ monitors:
 | `retention_days` | `30` | Prune check results older than this; incidents are never pruned |
 | `monitors[].id` | *(required)* | Stable identity; letters, digits, `.`, `_`, `-` |
 | `monitors[].name` | monitor ID | Display name |
-| `monitors[].url` | *(required)* | `http` or `https` endpoint |
+| `monitors[].url` | *(required)* | `http` or `https` endpoint; URL userinfo is rejected |
 | `monitors[].interval` | *(required)* | Delay after a check completes before the next one starts |
 | `monitors[].timeout` | *(required)* | Per-attempt HTTP timeout |
 | `monitors[].retries` | `1` | Additional attempts after the first failure |
 | `monitors[].enabled` | `true` | Set to `false` to pause a monitor without deleting its history |
 | `monitors[].checks` | *(none)* | Optional application-level assertions; see below |
-| `monitors[].checks.expected_status` | *(none)* | Non-empty list of exact codes (100–599) and quoted classes (`"1xx"`–`"5xx"`); omitted keeps HTTP 200–399 |
+| `monitors[].checks.expected_status` | *(none)* | Non-empty list of exact codes (100–599) and status classes (`1xx`–`5xx`, quoted or unquoted); omitted keeps HTTP 200–399 |
 | `monitors[].checks.body_contains` | *(none)* | Literal, case-sensitive response-body text; the first 64 KiB is inspected |
 | `monitors[].checks.headers` | *(none)* | Header names to exact values; names are case-insensitive |
 
@@ -246,7 +246,7 @@ monitors:
     interval: 30s
     timeout: 5s
     checks:
-      expected_status: [200, 201, "3xx"]
+      expected_status: [200, 2xx, "3xx"]
       body_contains: "\"status\":\"healthy\""
       headers:
         Content-Type: "application/json"
@@ -255,7 +255,7 @@ monitors:
 
 | Assertion | Syntax | Matching |
 |-----------|--------|----------|
-| `expected_status` | Non-empty list of exact codes (`100`–`599`) and quoted classes (`"1xx"`–`"5xx"`) | The response status must match **any** entry. Unquoted `200` is an exact code; quoted `"2xx"` is a class. Unquoted `2xx` is rejected. |
+| `expected_status` | Non-empty list of exact codes (`100`–`599`) and status classes (`1xx`–`5xx`, quoted or unquoted) | The response status must match **any** entry. Unquoted `200` is an exact code. A class may be written unquoted (`2xx`) or quoted (`"2xx"`); both forms are equivalent. |
 | `body_contains` | Non-empty string | Literal, **case-sensitive** substring search in the first 64 KiB (65,536 bytes) of the response body. |
 | `headers` | Mapping of header name to exact value | Header names are **case-insensitive**; values must match **exactly**. When a header has multiple values, any one match succeeds. |
 
@@ -290,7 +290,9 @@ inspected; one extra byte detects truncation. If the expected text is not found
 and the response was larger than the inspected prefix, the diagnostic says the
 body was truncated and names the 65,536-byte limit. Raw bodies, configured
 assertion values, and response header values are never persisted or included in
-diagnostics.
+diagnostics. Transport diagnostics also omit the target URL, so query-string
+values are never persisted in error messages; the error category and hostname
+are retained.
 
 **Diagnostics** are actionable and do not leak payloads or configured secrets,
 for example:
@@ -601,7 +603,7 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
 ## Limitations
 
 - **GET requests only** — only the HTTP GET method is supported
-- **No authentication** — custom request headers and auth tokens are not supported (response headers can be asserted, but requests cannot send them)
+- **No request authentication** — custom request headers, auth tokens, and URL userinfo are not supported; URLs containing credentials are rejected. Response headers can be asserted. Query strings are supported for monitoring and are not included in persisted diagnostics
 - **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
 - **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
 - **Redirect limit** — at most 10 redirects are followed

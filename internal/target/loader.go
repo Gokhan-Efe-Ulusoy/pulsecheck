@@ -13,6 +13,7 @@ var (
 	ErrInvalidURL        = errors.New("invalid URL format")
 	ErrUnsupportedScheme = errors.New("only HTTP and HTTPS schemes are supported")
 	ErrMissingHost       = errors.New("URL must have a host")
+	ErrURLCredentials    = errors.New("URL must not contain a username or password")
 )
 
 type Loader struct {
@@ -78,6 +79,13 @@ func (v *Validator) Validate(rawURL string) error {
 	// Check for host
 	if parsed.Host == "" {
 		return ErrMissingHost
+	}
+
+	// Credentials in the URL would be sent as implicit HTTP Basic
+	// authentication by net/http. Authentication is out of scope, so reject
+	// them instead of silently sending credentials to the target.
+	if parsed.User != nil {
+		return ErrURLCredentials
 	}
 
 	return nil
