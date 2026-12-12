@@ -43,7 +43,7 @@ func (c *Checker) Check(ctx context.Context, job exec.Job) exec.Result {
 	p := c.probeFor(job.Timeout)
 
 	started := c.clock.Now()
-	raw := p.Check(ctx, job.URL, job.Retries)
+	raw := p.CheckWith(ctx, job.URL, job.Retries, job.Checks)
 	completed := c.clock.Now()
 
 	result := exec.Result{
@@ -111,6 +111,8 @@ func mapStatus(status string) exec.Status {
 		return exec.StatusUp
 	case probe.StatusHTTPError:
 		return exec.StatusHTTPError
+	case probe.StatusCheckFailed:
+		return exec.StatusCheckFailed
 	default:
 		return exec.StatusUnreachable
 	}

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
 const minimalMonitor = `monitors:
@@ -361,5 +363,160 @@ func TestParseDoesNotTouchWorkingDirectory(t *testing.T) {
 	}
 	if cfg.StateFile != DefaultStateFile {
 		t.Errorf("StateFile = %q, want %q", cfg.StateFile, DefaultStateFile)
+	}
+}
+
+func TestLoadChecks(t *testing.T) {
+	cfg := loadBody(t, `monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+    checks:
+      expected_status: [200, 201, "3xx"]
+      body_contains: "healthy"
+      headers:
+        Content-Type: "application/json"
+        Cache-Control: "no-cache"
+`)
+	m := cfg.Monitors[0]
+	wantStatus := []probe.StatusExpectation{
+		{Code: 200},
+		{Code: 201},
+		{Class: 3},
+	}
+	if len(m.Checks.ExpectedStatus) != len(wantStatus) {
+		t.Fatalf("ExpectedStatus = %+v, want %+v", m.Checks.ExpectedStatus, wantStatus)
+	}
+	for i := range wantStatus {
+		if m.Checks.ExpectedStatus[i] != wantStatus[i] {
+			t.Errorf("ExpectedStatus[%d] = %+v, want %+v", i, m.Checks.ExpectedStatus[i], wantStatus[i])
+		}
+	}
+	if m.Checks.BodyContains != "healthy" {
+		t.Errorf("BodyContains = %q, want healthy", m.Checks.BodyContains)
+	}
+	wantHeaders := []probe.HeaderExpectation{
+		{Name: "Cache-Control", Value: "no-cache"},
+		{Name: "Content-Type", Value: "application/json"},
+	}
+	if len(m.Checks.Headers) != len(wantHeaders) {
+		t.Fatalf("Headers = %+v, want %+v", m.Checks.Headers, wantHeaders)
+	}
+	for i := range wantHeaders {
+		if m.Checks.Headers[i] != wantHeaders[i] {
+			t.Errorf("Headers[%d] = %+v, want %+v", i, m.Checks.Headers[i], wantHeaders[i])
+		}
+	}
+}
+
+func TestLoadLegacyConfigHasNoChecks(t *testing.T) {
+	cfg := loadBody(t, minimalMonitor)
+	if !cfg.Monitors[0].Checks.Empty() {
+		t.Errorf("Checks = %+v, want the zero value", cfg.Monitors[0].Checks)
+	}
+}
+
+func TestLoadRejectsBadChecks(t *testing.T) {
+	base := `monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+`
+	tests := []struct {
+		name   string
+		checks string
+		want   string
+	}{
+		{"empty expected_status", "    checks:\n      expected_status: []\n", "must not be empty"},
+		{"status code too low", "    checks:\n      expected_status: [99]\n", "must be an HTTP status code"},
+		{"status code too high", "    checks:\n      expected_status: [600]\n", "must be an HTTP status code"},
+		{"invalid class", "    checks:\n      expected_status: [\"6xx\"]\n", "must be one of"},
+		{"quoted number is not a class", "    checks:\n      expected_status: [\"200\"]\n", "must be one of"},
+		{"duplicate exact status", "    checks:\n      expected_status: [200, 200]\n", "duplicate entry"},
+		{"duplicate class", "    checks:\n      expected_status: [\"2xx\", \"2xx\"]\n", "duplicate entry"},
+		{"expected_status not a list", "    checks:\n      expected_status: 200\n", "must be a list"},
+		{"empty body", "    checks:\n      body_contains: \"\"\n", "body_contains must not be empty"},
+		{"whitespace body", "    checks:\n      body_contains: \"   \"\n", "body_contains must not be empty"},
+		{"non-string body", "    checks:\n      body_contains: 123\n", "body_contains must be a string"},
+		{"empty header name", "    checks:\n      headers:\n        \"\": value\n", "header name must not be empty"},
+		{"empty header value", "    checks:\n      headers:\n        X-Test: \"\"\n", "value must not be empty"},
+		{"whitespace header value", "    checks:\n      headers:\n        X-Test: \"   \"\n", "value must not be empty"},
+		{"non-string header value", "    checks:\n      headers:\n        X-Test: 123\n", "value must be a string"},
+		{"headers not a mapping", "    checks:\n      headers: [x]\n", "must be a mapping"},
+		{"duplicate header ignoring case", "    checks:\n      headers:\n        X-Test: a\n        x-test: b\n", "duplicate header"},
+		{"unknown checks field", "    checks:\n      body: healthy\n", "field body not found"},
+		{"duplicate checks key", "    checks:\n      body_contains: a\n      body_contains: b\n", "already defined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, base+tt.checks))
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateChecksProgrammatic(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Workers:          1,
+			QueueSize:        1,
+			StateFile:        "state.db",
+			FailureThreshold: 1,
+			SuccessThreshold: 1,
+			RetentionDays:    1,
+			Monitors: []Monitor{{
+				ID:       "api",
+				URL:      "https://example.com/",
+				Interval: time.Second,
+				Timeout:  time.Second,
+				Retries:  1,
+				Enabled:  true,
+			}},
+		}
+	}
+
+	valid := base()
+	valid.Monitors[0].Checks = probe.Checks{
+		ExpectedStatus: []probe.StatusExpectation{{Code: 200}, {Class: 3}},
+		BodyContains:   "healthy",
+		Headers:        []probe.HeaderExpectation{{Name: "Content-Type", Value: "application/json"}},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid checks rejected: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		checks probe.Checks
+		want   string
+	}{
+		{"empty status slice", probe.Checks{ExpectedStatus: []probe.StatusExpectation{}}, "expected_status must not be empty"},
+		{"invalid code", probe.Checks{ExpectedStatus: []probe.StatusExpectation{{Code: 42}}}, "must be between 100 and 599"},
+		{"invalid class", probe.Checks{ExpectedStatus: []probe.StatusExpectation{{Class: 6}}}, "invalid status expectation"},
+		{"duplicate status", probe.Checks{ExpectedStatus: []probe.StatusExpectation{{Code: 200}, {Code: 200}}}, "duplicate expected_status"},
+		{"whitespace body", probe.Checks{BodyContains: "   "}, "body_contains must not be empty"},
+		{"empty header name", probe.Checks{Headers: []probe.HeaderExpectation{{Name: "", Value: "x"}}}, "header name must not be empty"},
+		{"empty header value", probe.Checks{Headers: []probe.HeaderExpectation{{Name: "X-Test", Value: " "}}}, "value must not be empty"},
+		{"duplicate header", probe.Checks{Headers: []probe.HeaderExpectation{
+			{Name: "X-Test", Value: "a"},
+			{Name: "x-test", Value: "b"},
+		}}, "duplicate header"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Monitors[0].Checks = tt.checks
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want substring %q", err, tt.want)
+			}
+		})
 	}
 }

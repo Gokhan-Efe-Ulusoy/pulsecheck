@@ -100,6 +100,62 @@ func TestCheckStatusMapping(t *testing.T) {
 	}
 }
 
+func TestCheckMapsAssertionFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("starting up"))
+	}))
+	defer server.Close()
+
+	checker := newChecker()
+	defer checker.Close()
+
+	res := checker.Check(context.Background(), exec.Job{
+		MonitorID: "m",
+		URL:       server.URL,
+		Timeout:   time.Second,
+		Checks:    probe.Checks{BodyContains: "healthy"},
+	})
+	if res.Status != exec.StatusCheckFailed {
+		t.Fatalf("Status = %q, want CHECK_FAILED (%+v)", res.Status, res)
+	}
+	if res.Status.OK() {
+		t.Error("CHECK_FAILED must not be healthy")
+	}
+	if res.Error == "" {
+		t.Error("Error is empty, want a diagnostic")
+	}
+	if res.HTTPStatusCode != http.StatusOK {
+		t.Errorf("HTTPStatusCode = %d, want 200", res.HTTPStatusCode)
+	}
+}
+
+func TestCheckPassesAssertions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy"}`))
+	}))
+	defer server.Close()
+
+	checker := newChecker()
+	defer checker.Close()
+
+	res := checker.Check(context.Background(), exec.Job{
+		MonitorID: "m",
+		URL:       server.URL,
+		Timeout:   time.Second,
+		Checks: probe.Checks{
+			ExpectedStatus: []probe.StatusExpectation{{Code: 200}},
+			Headers:        []probe.HeaderExpectation{{Name: "content-type", Value: "application/json"}},
+			BodyContains:   "healthy",
+		},
+	})
+	if res.Status != exec.StatusUp {
+		t.Fatalf("Status = %q, want UP (%+v)", res.Status, res)
+	}
+}
+
 func TestCheckRetriesServerErrors(t *testing.T) {
 	var hits int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

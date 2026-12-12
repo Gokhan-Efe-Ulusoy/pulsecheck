@@ -114,15 +114,139 @@ func TestMigrationIsIdempotent(t *testing.T) {
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatalf("second Migrate: %v", err)
 	}
-	if got := countRows(t, s, "schema_migrations"); got != 1 {
-		t.Fatalf("schema_migrations rows = %d, want 1", got)
+	if got := countRows(t, s, "schema_migrations"); got != 2 {
+		t.Fatalf("schema_migrations rows = %d, want 2", got)
 	}
 	var version int
-	if err := s.db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&version); err != nil {
+	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 1 {
-		t.Fatalf("version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("latest version = %d, want 2", version)
+	}
+}
+
+// TestMigrationFromV1PreservesHistory builds a database with the original
+// schema, then applies the current migrations. Existing rows, indexes, and
+// foreign keys must survive, and CHECK_FAILED must become valid.
+func TestMigrationFromV1PreservesHistory(t *testing.T) {
+	ctx := context.Background()
+	path := testPath(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	body, err := migrationFS.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read v1 migration: %v", err)
+	}
+	if _, err := s.db.Exec(string(body)); err != nil {
+		t.Fatalf("apply v1 schema: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)`,
+		now.UnixMilli()); err != nil {
+		t.Fatalf("record v1 migration: %v", err)
+	}
+	insertMonitor(t, s, "api")
+	for i, status := range []string{"UP", "HTTP_ERROR", "UNREACHABLE"} {
+		at := now.Add(time.Duration(i) * time.Second).UnixMilli()
+		if _, err := s.db.Exec(`
+			INSERT INTO check_results
+				(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+			VALUES ('api', ?, ?, ?, 1, 1, 1)`, at, at, status); err != nil {
+			t.Fatalf("insert %s result: %v", status, err)
+		}
+	}
+	if _, err := s.db.Exec(`
+		INSERT INTO incidents (monitor_id, started_at, cause, created_at)
+		VALUES ('api', ?, 'old incident', ?)`, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatalf("insert incident: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close v1 database: %v", err)
+	}
+
+	s2 := openAt(t, path)
+	defer func() {
+		if err := s2.Close(); err != nil {
+			t.Errorf("close migrated database: %v", err)
+		}
+	}()
+
+	if got := countRows(t, s2, "schema_migrations"); got != 2 {
+		t.Fatalf("schema_migrations rows = %d, want 2", got)
+	}
+	if got := countRows(t, s2, "check_results"); got != 3 {
+		t.Fatalf("check_results rows after migration = %d, want 3", got)
+	}
+	if got := countRows(t, s2, "incidents"); got != 1 {
+		t.Fatalf("incidents after migration = %d, want 1", got)
+	}
+
+	var sqlText string
+	if err := s2.db.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'check_results'`).Scan(&sqlText); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sqlText, "CHECK_FAILED") {
+		t.Fatalf("migrated check_results does not allow CHECK_FAILED: %s", sqlText)
+	}
+
+	rows, err := s2.db.Query(`
+		SELECT name FROM sqlite_master
+		WHERE type = 'index' AND tbl_name = 'check_results' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var indexes []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		indexes = append(indexes, name)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantIndexes := []string{"idx_check_results_checked", "idx_check_results_monitor_checked"}
+	if strings.Join(indexes, ",") != strings.Join(wantIndexes, ",") {
+		t.Errorf("indexes = %v, want %v", indexes, wantIndexes)
+	}
+
+	inserted, err := s2.db.Exec(`
+		INSERT INTO check_results
+			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+		VALUES ('api', ?, ?, 'CHECK_FAILED', 1, 1, 1)`,
+		now.Add(time.Minute).UnixMilli(), now.Add(time.Minute).UnixMilli())
+	if err != nil {
+		t.Fatalf("insert CHECK_FAILED after migration: %v", err)
+	}
+	if id, err := inserted.LastInsertId(); err != nil {
+		t.Fatal(err)
+	} else if id <= 3 {
+		t.Errorf("new result id = %d, want greater than the migrated ids", id)
+	}
+
+	if _, err := s2.db.Exec(`
+		INSERT INTO check_results
+			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+		VALUES ('missing', ?, ?, 'UP', 1, 1, 1)`, now.UnixMilli(), now.UnixMilli()); err == nil {
+		t.Error("foreign key to monitors was lost during migration")
+	}
+	if _, err := s2.db.Exec(`DELETE FROM monitors WHERE id = 'api'`); err == nil {
+		t.Error("ON DELETE RESTRICT was lost during migration")
 	}
 }
 

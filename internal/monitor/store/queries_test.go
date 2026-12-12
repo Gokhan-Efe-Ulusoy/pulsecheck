@@ -10,6 +10,7 @@ import (
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/exec"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/state"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
 var testNow = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -249,6 +250,91 @@ func TestSyncConfigDisablesRemovedMonitors(t *testing.T) {
 	web = loadOne(t, s, "web")
 	if !web.Enabled || web.Status != state.Up {
 		t.Errorf("re-enabled monitor = enabled %v status %q, want true/UP", web.Enabled, web.Status)
+	}
+}
+
+func TestSyncConfigPreservesStateWhenChecksChange(t *testing.T) {
+	s := openClean(t)
+	ctx := context.Background()
+	monitor := testMonitor("api", "https://api.example.com/health", true)
+	monitor.Checks = probe.Checks{BodyContains: "healthy"}
+	if _, err := s.SyncConfig(ctx, []config.Monitor{monitor}, testNow); err != nil {
+		t.Fatal(err)
+	}
+
+	completed := testNow.Add(time.Minute)
+	apply(t, s, upResult("api", completed),
+		state.Snapshot{Status: state.Up, ConsecutiveSuccesses: 2}, state.EventNone, "")
+
+	updated := monitor
+	updated.Checks = probe.Checks{
+		ExpectedStatus: []probe.StatusExpectation{{Code: 200}},
+		BodyContains:   "ready",
+		Headers:        []probe.HeaderExpectation{{Name: "Content-Type", Value: "application/json"}},
+	}
+	report, err := s.SyncConfig(ctx, []config.Monitor{updated}, testNow.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("SyncConfig: %v", err)
+	}
+	if report.Updated != 1 || report.Reset != 0 {
+		t.Fatalf("report = %+v, want an update without a reset", report)
+	}
+
+	m := loadOne(t, s, "api")
+	if m.Status != state.Up || m.ConsecutiveSuccesses != 2 {
+		t.Errorf("state = %+v, want preserved UP with 2 successes", m)
+	}
+	if !m.LastCheckedAt.Equal(completed) {
+		t.Errorf("LastCheckedAt = %v, want %v", m.LastCheckedAt, completed)
+	}
+}
+
+func TestApplyOutcomePersistsCheckFailed(t *testing.T) {
+	s := openClean(t)
+	ctx := context.Background()
+	if _, err := s.SyncConfig(ctx, []config.Monitor{
+		testMonitor("api", "https://api.example.com/health", true),
+	}, testNow); err != nil {
+		t.Fatal(err)
+	}
+
+	completed := testNow.Add(time.Minute)
+	failed := upResult("api", completed)
+	failed.Status = exec.StatusCheckFailed
+	failed.Error = `response body did not contain expected text "healthy"`
+	apply(t, s, failed,
+		state.Snapshot{Status: state.Down, ConsecutiveFailures: 2},
+		state.EventIncidentOpened, failed.Error)
+
+	var (
+		status  string
+		errMsg  string
+		httpVal int
+	)
+	if err := s.db.QueryRow(
+		`SELECT status, error_message, http_status_code FROM check_results`).
+		Scan(&status, &errMsg, &httpVal); err != nil {
+		t.Fatal(err)
+	}
+	if status != "CHECK_FAILED" {
+		t.Errorf("status = %q, want CHECK_FAILED", status)
+	}
+	if errMsg != failed.Error {
+		t.Errorf("error_message = %q, want %q", errMsg, failed.Error)
+	}
+	if httpVal != 200 {
+		t.Errorf("http_status_code = %d, want 200", httpVal)
+	}
+
+	m := loadOne(t, s, "api")
+	if m.Status != state.Down || m.ConsecutiveFailures != 2 {
+		t.Errorf("state = %+v, want DOWN after CHECK_FAILED", m)
+	}
+	if !m.LastFailureAt.Equal(completed) {
+		t.Errorf("LastFailureAt = %v, want %v", m.LastFailureAt, completed)
+	}
+	if got := countRows(t, s, "incidents"); got != 1 {
+		t.Errorf("incidents = %d, want 1", got)
 	}
 }
 
