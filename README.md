@@ -8,6 +8,7 @@ PulseCheck is a local-first developer tool: you give it a list of URLs, it probe
 
 - **Concurrent checking** — probe multiple URLs simultaneously with a bounded worker pool
 - **Continuous monitoring** — YAML-defined intervals, SQLite history, and automatic incident tracking
+- **Application-aware checks** — exact status codes and status classes, response-body text, and exact response-header assertions
 - **Latency statistics** — average, minimum, maximum, and P50 / P75 / P90 / P95 percentiles
 - **Smart retry logic** — automatic retry on transient failures (timeouts, connection errors, HTTP 5xx)
 - **Multiple output formats** — terminal table, JSON, and CSV
@@ -177,6 +178,11 @@ monitors:
     timeout: 5s
     retries: 2
     enabled: true
+    checks:
+      expected_status: [200, "2xx"]
+      body_contains: "healthy"
+      headers:
+        Content-Type: "application/json"
 ```
 
 | Field | Default | Description |
@@ -194,6 +200,10 @@ monitors:
 | `monitors[].timeout` | *(required)* | Per-attempt HTTP timeout |
 | `monitors[].retries` | `1` | Additional attempts after the first failure |
 | `monitors[].enabled` | `true` | Set to `false` to pause a monitor without deleting its history |
+| `monitors[].checks` | *(none)* | Optional application-level assertions; see below |
+| `monitors[].checks.expected_status` | *(none)* | Non-empty list of exact codes (100–599) and quoted classes (`"1xx"`–`"5xx"`); omitted keeps HTTP 200–399 |
+| `monitors[].checks.body_contains` | *(none)* | Literal, case-sensitive response-body text; the first 64 KiB is inspected |
+| `monitors[].checks.headers` | *(none)* | Header names to exact values; names are case-insensitive |
 
 #### Configuration synchronization
 
@@ -209,6 +219,7 @@ invalidates operational state.
 | `timeout` changes | Preserve status, counters, timestamps, and history |
 | `retries` changes | Preserve status, counters, timestamps, and history |
 | `enabled` changes | Preserve state; `false` pauses checks without deleting history, and re-enabling resumes from the stored state |
+| `checks` changes | Preserve status, counters, timestamps, and history; the new assertions apply on the next check |
 | Monitor removed from the file | Disable it; rows and history are retained, never deleted |
 
 A URL change is the only configuration change that changes what is being
@@ -222,6 +233,79 @@ opens when a monitor transitions to DOWN and resolves on DOWN to UP.
 
 Keep `state_file` on a local disk, and run only one monitor process per state
 file. Check results can be pruned; monitor rows and incident history are kept.
+
+### Application-aware checks
+
+The optional `checks` block asserts application-level behavior after a
+successful transport:
+
+```yaml
+monitors:
+  - id: api-health
+    url: https://api.example.com/health
+    interval: 30s
+    timeout: 5s
+    checks:
+      expected_status: [200, 201, "3xx"]
+      body_contains: "\"status\":\"healthy\""
+      headers:
+        Content-Type: "application/json"
+        Cache-Control: "no-cache"
+```
+
+| Assertion | Syntax | Matching |
+|-----------|--------|----------|
+| `expected_status` | Non-empty list of exact codes (`100`–`599`) and quoted classes (`"1xx"`–`"5xx"`) | The response status must match **any** entry. Unquoted `200` is an exact code; quoted `"2xx"` is a class. Unquoted `2xx` is rejected. |
+| `body_contains` | Non-empty string | Literal, **case-sensitive** substring search in the first 64 KiB (65,536 bytes) of the response body. |
+| `headers` | Mapping of header name to exact value | Header names are **case-insensitive**; values must match **exactly**. When a header has multiple values, any one match succeeds. |
+
+Rules:
+
+- `expected_status` must contain at least one entry. If omitted, the original
+  HTTP 200–399 success range is used.
+- Empty or whitespace-only `body_contains` and `headers` values are rejected.
+- Duplicate status entries and duplicate header names (including names that
+  differ only by case) are rejected.
+- Regular HTTP header-name characters are required; an empty or invalid name is
+  rejected.
+
+**Evaluation order and failure statuses.** Each attempt evaluates transport,
+then status, then headers, then body, and returns the first failure:
+
+| Failure | Status | Retry |
+|---------|--------|-------|
+| DNS, connection, TLS, or timeout | `UNREACHABLE` | Yes, as before |
+| Status does not match `expected_status` | `HTTP_ERROR` | HTTP 5xx only, as before |
+| Header or body assertion fails | `CHECK_FAILED` | No |
+| Everything matches | `UP` | No |
+
+`CHECK_FAILED` is a first-class failure: `.OK()` is false, it increments failure
+counters, contributes to thresholds, and opens/resolves incidents exactly like
+`HTTP_ERROR`. Assertion failures are not retried, because a missing header or
+body text rarely changes between immediate attempts.
+
+**Body inspection.** Without `body_contains`, at most 1 KiB is drained so small
+responses can reuse the connection. With `body_contains`, at most 64 KiB is
+inspected; one extra byte detects truncation. If the expected text is not found
+and the response was larger than the inspected prefix, the diagnostic says the
+body was truncated and names the 65,536-byte limit. Raw bodies and header values
+are never persisted or included in diagnostics.
+
+**Diagnostics** are actionable and do not leak payloads, for example:
+
+```text
+expected HTTP status 200 or 2xx, received 503
+response header "Content-Type" did not match expected value
+response header "X-Request-Id" was missing
+response body did not contain expected text "\"status\":\"healthy\""
+expected body text was not found within the first 65536 bytes; response body was truncated for inspection
+```
+
+**Backward compatibility.** Existing configuration files parse unchanged.
+Without `checks`, behavior is identical to earlier releases: 200–399 is `UP`,
+and only the bounded 1 KiB body drain occurs. Changing `checks` in YAML updates
+the assertions without resetting monitor state or history; the next check uses
+the new rules.
 
 ## Usage
 
@@ -432,6 +516,7 @@ PulseCheck retries only idempotent GET requests, and only on transient failures:
 | HTTP 429 (Rate Limited) | No |
 | HTTP 400–499 (other) | No |
 | HTTP 200–399 | No |
+| Assertion failure (`CHECK_FAILED`) | No |
 
 Backoff is linear: `attempt * 200ms` (200ms before the 2nd attempt, 400ms before the 3rd, and so on). The context is checked before each attempt and during the backoff wait, so cancellation stops retries promptly.
 
@@ -439,11 +524,14 @@ Backoff is linear: `attempt * 200ms` (200ms before the 2nd attempt, 400ms before
 
 | Status | Meaning |
 |--------|---------|
-| `UP` | HTTP 2xx or 3xx (the server was reached and answered successfully) |
-| `HTTP_ERROR` | HTTP 4xx or 5xx (the server was reached but returned an error) |
+| `UP` | The response matched the configured assertions (default: HTTP 2xx or 3xx) |
+| `HTTP_ERROR` | The server was reached but the status did not match the expectation (default: HTTP 4xx or 5xx) |
+| `CHECK_FAILED` | The status passed but a configured header or body assertion failed |
 | `UNREACHABLE` | DNS, connection, TLS, or timeout failure (the server could not be reached) |
 
-A reachable server that returns `404` is reported as `HTTP_ERROR`, not `UP`: reachability and application health are deliberately kept distinct.
+A reachable server that returns `404` is reported as `HTTP_ERROR`, not `UP`:
+reachability and application health are deliberately kept distinct. In monitor
+mode, `CHECK_FAILED` counts as a failure for thresholds and incidents.
 
 ## Testing
 
@@ -511,11 +599,11 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
 ## Limitations
 
 - **GET requests only** — only the HTTP GET method is supported
-- **No authentication** — custom headers and auth tokens are not supported
+- **No authentication** — custom request headers and auth tokens are not supported (response headers can be asserted, but requests cannot send them)
 - **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
 - **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
 - **Redirect limit** — at most 10 redirects are followed
-- **Bounded body read** — at most 1 KiB of each response body is read (enough to allow connection reuse for small responses); larger bodies are not downloaded. Connections for larger bodies are closed instead of reused, and latency is sampled before the body read, so the cap never inflates a single measurement
+- **Bounded body read** — at most 1 KiB of each response body is drained when no body assertion is configured. With `body_contains`, at most 64 KiB is inspected (one extra byte detects truncation); matches beyond that prefix are not found and the diagnostic says so. Latency is sampled before the body read, so neither cap inflates a single measurement
 
 See [Roadmap](#roadmap) for planned work.
 
@@ -556,9 +644,10 @@ Pre-release tags (e.g., `v1.0.0-rc.1`) create pre-release GitHub Releases.
 - [x] Periodic monitoring with configurable intervals
 - [x] SQLite storage for historical measurements
 - [x] YAML configuration file
+- [x] Application-aware status, header, and body checks
 - [ ] Per-endpoint latency trend graphs
 - [ ] Webhook/Telegram/Discord notifications
-- [ ] Custom HTTP headers support
+- [ ] Custom request HTTP headers support
 - [ ] TLS certificate expiration checking
 - [ ] HTML dashboard
 - [ ] WebSocket endpoint support
