@@ -72,8 +72,13 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 		"disabled", report.Disabled,
 	)
 
-	if _, err := pruneOnce(ctx, st, cfg.RetentionDays, clock.Now()); err != nil {
-		return err
+	if deleted, err := pruneOnce(ctx, st, cfg.RetentionDays, clock.Now()); err != nil {
+		// Retention is maintenance, not a prerequisite for monitoring. A
+		// failed cleanup is logged and monitoring continues; the DELETE is a
+		// single atomic statement, so a failure cannot leave partial deletions.
+		logger.Error("startup retention pruning failed", "error", err)
+	} else {
+		logger.Info("pruned old check results", "deleted", deleted)
 	}
 
 	pruneCtx, stopPrune := context.WithCancel(ctx)

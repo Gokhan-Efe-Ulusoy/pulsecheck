@@ -1,11 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,11 +44,16 @@ func newTestConfig(t *testing.T, url string, interval time.Duration, failureThre
 
 func runApp(t *testing.T, cfg *config.Config, duration time.Duration) {
 	t.Helper()
+	runAppWithOptions(t, cfg, duration, Options{})
+}
+
+func runAppWithOptions(t *testing.T, cfg *config.Config, duration time.Duration, opts Options) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg, Options{}) }()
+	go func() { done <- Run(ctx, cfg, opts) }()
 
 	select {
 	case err := <-done:
@@ -236,5 +244,97 @@ func TestRunPrunesOldResults(t *testing.T) {
 func TestRunRequiresConfig(t *testing.T) {
 	if err := Run(context.Background(), nil, Options{}); err == nil {
 		t.Fatal("nil configuration was accepted")
+	}
+}
+
+func TestRunContinuesWhenStartupPruneFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := newTestConfig(t, server.URL, 40*time.Millisecond, 2, 2)
+	ctx := context.Background()
+
+	// Seed an expired result, then make every DELETE fail. The cleanup must
+	// report the failure without deleting anything and without stopping
+	// monitoring.
+	st, err := store.Open(ctx, cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SyncConfig(ctx, cfg.Monitors, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	if err := st.ApplyOutcome(ctx, store.Outcome{
+		Result: exec.Result{
+			MonitorID:      "api",
+			URL:            server.URL,
+			Status:         exec.StatusUp,
+			HTTPStatusCode: http.StatusOK,
+			Attempts:       1,
+			CheckedAt:      old,
+			CompletedAt:    old,
+		},
+		Snapshot: state.Snapshot{Status: state.Up, ConsecutiveSuccesses: 2},
+		Now:      old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db := openDB(t, cfg.StateFile)
+	if _, err := db.Exec(`
+		CREATE TRIGGER reject_prune
+		BEFORE DELETE ON check_results
+		BEGIN
+			SELECT RAISE(ABORT, 'forced prune failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	runAppWithOptions(t, cfg, 300*time.Millisecond, Options{Logger: logger})
+
+	logged := logs.String()
+	if !strings.Contains(logged, "startup retention pruning failed") {
+		t.Errorf("startup prune failure was not logged: %s", logged)
+	}
+	if !strings.Contains(logged, "forced prune failure") {
+		t.Errorf("log does not include the prune error: %s", logged)
+	}
+
+	db = openDB(t, cfg.StateFile)
+	cutoff := time.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+	if got := count(t, db, `SELECT COUNT(*) FROM check_results WHERE checked_at < ?`, cutoff); got != 1 {
+		t.Errorf("expired rows after failed prune = %d, want 1 preserved atomically", got)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM monitors`); got != 1 {
+		t.Errorf("monitors = %d, want 1", got)
+	}
+
+	m := loadMonitor(t, cfg.StateFile)
+	if m.LastCheckedAt.IsZero() {
+		t.Error("monitoring did not start after the prune failure")
+	}
+}
+
+func TestRunFailsWhenDatabaseInitializationFails(t *testing.T) {
+	cfg := newTestConfig(t, "https://example.com/", time.Hour, 2, 2)
+	// An existing directory cannot be opened as a SQLite database.
+	cfg.StateFile = t.TempDir()
+
+	if err := Run(context.Background(), cfg, Options{}); err == nil {
+		t.Fatal("Run succeeded with an unusable state file")
 	}
 }

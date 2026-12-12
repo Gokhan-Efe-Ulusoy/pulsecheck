@@ -479,6 +479,42 @@ func TestPruneResultsRequiresCutoff(t *testing.T) {
 	}
 }
 
+func TestPruneResultsFailureDeletesNothing(t *testing.T) {
+	s := openClean(t)
+	ctx := context.Background()
+	if _, err := s.SyncConfig(ctx, []config.Monitor{
+		testMonitor("api", "https://api.example.com/health", true),
+	}, testNow); err != nil {
+		t.Fatal(err)
+	}
+
+	insertResult(t, s, "api", testNow.Add(-40*24*time.Hour).UnixMilli())
+	insertResult(t, s, "api", testNow.Add(-time.Hour).UnixMilli())
+
+	if _, err := s.db.Exec(`
+		CREATE TRIGGER reject_prune
+		BEFORE DELETE ON check_results
+		BEGIN
+			SELECT RAISE(ABORT, 'forced prune failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := s.PruneResults(ctx, testNow)
+	if err == nil {
+		t.Fatal("PruneResults succeeded despite the failing trigger")
+	}
+	if !strings.Contains(err.Error(), "forced prune failure") {
+		t.Errorf("err = %v, want the trigger failure", err)
+	}
+	if got := countRows(t, s, "check_results"); got != 2 {
+		t.Errorf("check_results = %d after failed prune, want both rows preserved", got)
+	}
+	if got := countRows(t, s, "monitors"); got != 1 {
+		t.Errorf("monitors = %d after failed prune, want 1", got)
+	}
+}
+
 func TestCheckResultsAreOrderedByNumericMillis(t *testing.T) {
 	s := openClean(t)
 	if _, err := s.SyncConfig(context.Background(), []config.Monitor{
