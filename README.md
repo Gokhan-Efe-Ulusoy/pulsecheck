@@ -94,7 +94,7 @@ Output:
 pulsecheck v1.0.0
   commit: abc1234
   date:   2024-01-15T10:30:00Z
-  go:     go1.23.0
+  go:     go1.26.0
 ```
 
 Local builds (without `-ldflags`) show `dev` / `unknown` values. The release
@@ -195,12 +195,30 @@ monitors:
 | `monitors[].retries` | `1` | Additional attempts after the first failure |
 | `monitors[].enabled` | `true` | Set to `false` to pause a monitor without deleting its history |
 
+#### Configuration synchronization
+
+The YAML file is reconciled with the database at every start. Existing monitor
+rows are updated in place, so only a change that alters the monitored target
+invalidates operational state.
+
+| Configuration change | Operational state |
+|----------------------|-------------------|
+| `url` changes | Reset status to `UNKNOWN`, clear counters and last-check timestamps, and resolve any open incident with the resolution `configuration changed` |
+| `name` changes | Preserve status, counters, timestamps, and history |
+| `interval` changes | Preserve status, counters, timestamps, and history |
+| `timeout` changes | Preserve status, counters, timestamps, and history |
+| `retries` changes | Preserve status, counters, timestamps, and history |
+| `enabled` changes | Preserve state; `false` pauses checks without deleting history, and re-enabling resumes from the stored state |
+| Monitor removed from the file | Disable it; rows and history are retained, never deleted |
+
+A URL change is the only configuration change that changes what is being
+monitored, so it is the only one that resets operational state. Incident
+history is kept even when an open incident is resolved as a configuration
+change.
+
 Scheduling uses a fixed delay measured from completion, so a slow endpoint
 never overlaps with itself. Only `UP` (2xx/3xx) counts as success. An incident
-opens when a monitor transitions to DOWN and resolves on DOWN to UP. Changing a
-monitor's URL resets it to UNKNOWN, clears its counters, and resolves any open
-incident as a configuration change; name and interval changes keep runtime
-state. Removing a monitor disables it instead of deleting its rows.
+opens when a monitor transitions to DOWN and resolves on DOWN to UP.
 
 Keep `state_file` on a local disk, and run only one monitor process per state
 file. Check results can be pruned; monitor rows and incident history are kept.
