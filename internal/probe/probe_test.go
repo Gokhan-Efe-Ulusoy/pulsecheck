@@ -442,8 +442,8 @@ func TestProbe_CheckWith_BodyAssertion(t *testing.T) {
 		diag   string
 	}{
 		{"text present", "service is healthy", "healthy", StatusUp, ""},
-		{"text missing", "starting up", "healthy", StatusCheckFailed, `response body did not contain expected text "healthy"`},
-		{"case sensitive", "Healthy", "healthy", StatusCheckFailed, `response body did not contain expected text "healthy"`},
+		{"text missing", "starting up", "healthy", StatusCheckFailed, "response body did not contain the configured expected text"},
+		{"case sensitive", "Healthy", "healthy", StatusCheckFailed, "response body did not contain the configured expected text"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -463,6 +463,50 @@ func TestProbe_CheckWith_BodyAssertion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbe_CheckWith_DoesNotLeakConfiguredAssertions(t *testing.T) {
+	const sentinel = "PULSECHECK_SECRET_SENTINEL_9F21"
+
+	t.Run("body literal", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("starting up"))
+		}))
+		defer server.Close()
+
+		result := NewProbe(5*time.Second).CheckWith(context.Background(), server.URL, 0,
+			Checks{BodyContains: sentinel})
+		if result.Status != StatusCheckFailed {
+			t.Fatalf("Status = %q, want CHECK_FAILED (%+v)", result.Status, result)
+		}
+		if strings.Contains(result.Error, sentinel) {
+			t.Errorf("diagnostic leaked the configured body literal: %q", result.Error)
+		}
+		if !strings.Contains(result.Error, "configured expected text") {
+			t.Errorf("Error = %q, want an understandable safe diagnostic", result.Error)
+		}
+	})
+
+	t.Run("header value", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Api-Key", "different")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		result := NewProbe(5*time.Second).CheckWith(context.Background(), server.URL, 0,
+			Checks{Headers: []HeaderExpectation{{Name: "X-Api-Key", Value: sentinel}}})
+		if result.Status != StatusCheckFailed {
+			t.Fatalf("Status = %q, want CHECK_FAILED (%+v)", result.Status, result)
+		}
+		if strings.Contains(result.Error, sentinel) {
+			t.Errorf("diagnostic leaked the configured header value: %q", result.Error)
+		}
+		if !strings.Contains(result.Error, "did not match expected value") {
+			t.Errorf("Error = %q, want an understandable safe diagnostic", result.Error)
+		}
+	})
 }
 
 func TestProbe_CheckWith_DoesNotLeakResponseData(t *testing.T) {

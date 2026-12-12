@@ -279,8 +279,8 @@ func TestRunApplicationChecksOpenAndResolveIncident(t *testing.T) {
 	if err := db.QueryRow(`SELECT cause FROM incidents WHERE resolved_at IS NULL`).Scan(&cause); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cause, `response body did not contain expected text "healthy"`) {
-		t.Errorf("incident cause = %q, want the assertion diagnostic", cause)
+	if !strings.Contains(cause, "response body did not contain the configured expected text") {
+		t.Errorf("incident cause = %q, want the safe assertion diagnostic", cause)
 	}
 
 	healthy.Store(true)
@@ -294,6 +294,51 @@ func TestRunApplicationChecksOpenAndResolveIncident(t *testing.T) {
 	}
 	if got := count(t, db, `SELECT COUNT(*) FROM check_results WHERE status = 'UP'`); got < 1 {
 		t.Errorf("UP rows = %d, want at least one", got)
+	}
+}
+
+func TestRunAssertionDiagnosticsDoNotLeakSecrets(t *testing.T) {
+	const sentinel = "PULSECHECK_SECRET_SENTINEL_9F21"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("starting up"))
+	}))
+	defer server.Close()
+
+	cfg := newTestConfig(t, server.URL, 40*time.Millisecond, 1, 1)
+	cfg.Monitors[0].Checks = probe.Checks{BodyContains: sentinel}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	runAppWithOptions(t, cfg, 250*time.Millisecond, Options{Logger: logger})
+
+	db := openDB(t, cfg.StateFile)
+	if got := count(t, db, `SELECT COUNT(*) FROM check_results WHERE status = 'CHECK_FAILED'`); got < 1 {
+		t.Fatalf("CHECK_FAILED rows = %d, want at least one", got)
+	}
+	if got := count(t, db,
+		`SELECT COUNT(*) FROM check_results WHERE instr(error_message, ?) > 0`, sentinel); got != 0 {
+		t.Errorf("check_results contain the configured body literal in %d rows", got)
+	}
+	if got := count(t, db,
+		`SELECT COUNT(*) FROM incidents WHERE instr(cause, ?) > 0`, sentinel); got != 0 {
+		t.Errorf("incident records contain the configured body literal in %d rows", got)
+	}
+	var safeDiagnostics int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM check_results
+		 WHERE instr(error_message, 'configured expected text') > 0`).Scan(&safeDiagnostics); err != nil {
+		t.Fatal(err)
+	}
+	if safeDiagnostics == 0 {
+		t.Error("check_results do not contain an understandable safe diagnostic")
+	}
+	if strings.Contains(logs.String(), sentinel) {
+		t.Errorf("logs leaked the configured body literal: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "configured expected text") {
+		t.Errorf("logs do not include the safe diagnostic: %s", logs.String())
 	}
 }
 

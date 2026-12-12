@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -71,6 +72,54 @@ func countRows(t *testing.T, s *Store, table string) int {
 		t.Fatalf("count %s: %v", table, err)
 	}
 	return n
+}
+
+// openV1 creates a database that contains only the original migration. It is
+// used to exercise upgrades from an existing Sprint 1 state file.
+func openV1(t *testing.T, path string) *Store {
+	t.Helper()
+	ctx := context.Background()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`); err != nil {
+		_ = s.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	body, err := migrationFS.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		_ = s.Close()
+		t.Fatalf("read v1 migration: %v", err)
+	}
+	if _, err := s.db.Exec(string(body)); err != nil {
+		_ = s.Close()
+		t.Fatalf("apply v1 schema: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)`,
+		time.Now().UTC().UnixMilli()); err != nil {
+		_ = s.Close()
+		t.Fatalf("record v1 migration: %v", err)
+	}
+	return s
+}
+
+func sequenceValue(t *testing.T, s *Store, name string) int64 {
+	t.Helper()
+	var seq int64
+	err := s.db.QueryRow(`SELECT seq FROM sqlite_sequence WHERE name = ?`, name).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read sqlite_sequence for %q: %v", name, err)
+	}
+	return seq
 }
 
 func TestOpenAppliesPragmas(t *testing.T) {
@@ -239,6 +288,41 @@ func TestMigrationFromV1PreservesHistory(t *testing.T) {
 		t.Errorf("new result id = %d, want greater than the migrated ids", id)
 	}
 
+	constraints := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "invalid status",
+			sql: `INSERT INTO check_results
+				(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+				VALUES ('api', ?, ?, 'BOGUS', 1, 1, 1)`,
+			args: []any{now.UnixMilli(), now.UnixMilli()},
+		},
+		{
+			name: "zero attempts",
+			sql: `INSERT INTO check_results
+				(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+				VALUES ('api', ?, ?, 'UP', 1, 1, 0)`,
+			args: []any{now.UnixMilli(), now.UnixMilli()},
+		},
+		{
+			name: "completed before checked",
+			sql: `INSERT INTO check_results
+				(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+				VALUES ('api', ?, ?, 'UP', 1, 1, 1)`,
+			args: []any{now.UnixMilli(), now.UnixMilli() - 1},
+		},
+	}
+	for _, constraint := range constraints {
+		t.Run("constraint_"+constraint.name, func(t *testing.T) {
+			if _, err := s2.db.Exec(constraint.sql, constraint.args...); err == nil {
+				t.Fatalf("migrated schema accepted %s", constraint.name)
+			}
+		})
+	}
+
 	if _, err := s2.db.Exec(`
 		INSERT INTO check_results
 			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
@@ -247,6 +331,165 @@ func TestMigrationFromV1PreservesHistory(t *testing.T) {
 	}
 	if _, err := s2.db.Exec(`DELETE FROM monitors WHERE id = 'api'`); err == nil {
 		t.Error("ON DELETE RESTRICT was lost during migration")
+	}
+}
+
+// TestMigrationPreservesAutoincrementHighWaterMark reproduces the retention
+// case: the highest IDs were deleted, but SQLite still reserves them. The
+// rebuild must preserve that reservation so recycled IDs are impossible.
+func TestMigrationPreservesAutoincrementHighWaterMark(t *testing.T) {
+	const (
+		totalRows  = 10000
+		lastLiveID = 8000
+	)
+
+	path := testPath(t)
+	s := openV1(t, path)
+	insertMonitor(t, s, "api")
+	if _, err := s.db.Exec(`
+		WITH RECURSIVE seq(n) AS (
+			SELECT 1
+			UNION ALL
+			SELECT n + 1 FROM seq WHERE n < ?
+		)
+		INSERT INTO check_results
+			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+		SELECT 'api', n, n, 'UP', 1, 1, 1 FROM seq`, totalRows); err != nil {
+		t.Fatalf("seed check results: %v", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM check_results WHERE id > ?`, lastLiveID); err != nil {
+		t.Fatalf("prune high IDs: %v", err)
+	}
+	if got := countRows(t, s, "check_results"); got != lastLiveID {
+		t.Fatalf("surviving rows = %d, want %d", got, lastLiveID)
+	}
+	if got := sequenceValue(t, s, "check_results"); got != totalRows {
+		t.Fatalf("pre-migration sequence = %d, want %d", got, totalRows)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close v1 database: %v", err)
+	}
+
+	s2 := openAt(t, path)
+	defer func() {
+		if err := s2.Close(); err != nil {
+			t.Errorf("close migrated database: %v", err)
+		}
+	}()
+
+	if got := countRows(t, s2, "check_results"); got != lastLiveID {
+		t.Fatalf("check_results after migration = %d, want %d", got, lastLiveID)
+	}
+	var maxID int64
+	if err := s2.db.QueryRow(`SELECT MAX(id) FROM check_results`).Scan(&maxID); err != nil {
+		t.Fatal(err)
+	}
+	if maxID != lastLiveID {
+		t.Fatalf("MAX(id) = %d, want %d", maxID, lastLiveID)
+	}
+	if got := sequenceValue(t, s2, "check_results"); got != totalRows {
+		t.Fatalf("post-migration sequence = %d, want the preserved high-water mark %d", got, totalRows)
+	}
+
+	inserted, err := s2.db.Exec(`
+		INSERT INTO check_results
+			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+		VALUES ('api', ?, ?, 'UP', 1, 1, 1)`, totalRows+1, totalRows+1)
+	if err != nil {
+		t.Fatalf("insert after migration: %v", err)
+	}
+	id, err := inserted.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id <= totalRows {
+		t.Fatalf("new id = %d, want greater than the consumed high-water mark %d", id, totalRows)
+	}
+	if got := sequenceValue(t, s2, "check_results"); got != id {
+		t.Fatalf("sequence after insert = %d, want %d", got, id)
+	}
+}
+
+func TestMigrationEmptyDatabaseStartsAtOne(t *testing.T) {
+	s := openClean(t)
+	if got := countRows(t, s, "check_results"); got != 0 {
+		t.Fatalf("check_results = %d, want 0", got)
+	}
+	if got := sequenceValue(t, s, "check_results"); got != 0 {
+		t.Fatalf("sequence = %d, want no reserved IDs", got)
+	}
+
+	now := insertMonitor(t, s, "api")
+	inserted, err := s.db.Exec(`
+		INSERT INTO check_results
+			(monitor_id, checked_at, completed_at, status, latency_ms, total_duration_ms, attempts)
+		VALUES ('api', ?, ?, 'UP', 1, 1, 1)`, now, now)
+	if err != nil {
+		t.Fatalf("insert into empty migrated database: %v", err)
+	}
+	id, err := inserted.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != 1 {
+		t.Fatalf("first id = %d, want 1", id)
+	}
+}
+
+// TestMigrationFailureRollsBack verifies the migration runner's transaction:
+// a failing migration must not record its version or damage the old table.
+func TestMigrationFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	path := testPath(t)
+	s := openV1(t, path)
+	now := insertMonitor(t, s, "api")
+	insertResult(t, s, "api", now)
+	insertResult(t, s, "api", now+1)
+	if _, err := s.db.Exec(`CREATE TABLE check_results_new (id INTEGER)`); err != nil {
+		t.Fatalf("create conflicting table: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close v1 database: %v", err)
+	}
+
+	s2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := s2.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	}()
+	if err := s2.Migrate(ctx); err == nil {
+		t.Fatal("migration succeeded despite the conflicting table")
+	}
+	if got := countRows(t, s2, "schema_migrations"); got != 1 {
+		t.Errorf("schema_migrations after failed migration = %d, want 1", got)
+	}
+	if got := countRows(t, s2, "check_results"); got != 2 {
+		t.Errorf("check_results after failed migration = %d, want 2", got)
+	}
+	var tableSQL string
+	if err := s2.db.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'check_results'`).Scan(&tableSQL); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tableSQL, "CHECK_FAILED") {
+		t.Errorf("failed migration partially modified check_results: %s", tableSQL)
+	}
+
+	if _, err := s2.db.Exec(`DROP TABLE check_results_new`); err != nil {
+		t.Fatalf("drop conflicting table: %v", err)
+	}
+	if err := s2.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate after removing the conflict: %v", err)
+	}
+	if got := countRows(t, s2, "schema_migrations"); got != 2 {
+		t.Errorf("schema_migrations after retry = %d, want 2", got)
+	}
+	if got := countRows(t, s2, "check_results"); got != 2 {
+		t.Errorf("check_results after retry = %d, want 2", got)
 	}
 }
 

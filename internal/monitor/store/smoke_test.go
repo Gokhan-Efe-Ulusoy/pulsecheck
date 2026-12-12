@@ -91,7 +91,7 @@ func TestStoreSmoke(t *testing.T) {
 
 	checkFailed := up
 	checkFailed.Status = exec.StatusCheckFailed
-	checkFailed.Error = `response body did not contain expected text "healthy"`
+	checkFailed.Error = "response body did not contain the configured expected text"
 	checkFailed.CheckedAt = now.Add(30 * time.Second)
 	checkFailed.CompletedAt = checkFailed.CheckedAt
 	if err := s.ApplyOutcome(ctx, Outcome{

@@ -301,7 +301,7 @@ func TestApplyOutcomePersistsCheckFailed(t *testing.T) {
 	completed := testNow.Add(time.Minute)
 	failed := upResult("api", completed)
 	failed.Status = exec.StatusCheckFailed
-	failed.Error = `response body did not contain expected text "healthy"`
+	failed.Error = "response body did not contain the configured expected text"
 	apply(t, s, failed,
 		state.Snapshot{Status: state.Down, ConsecutiveFailures: 2},
 		state.EventIncidentOpened, failed.Error)

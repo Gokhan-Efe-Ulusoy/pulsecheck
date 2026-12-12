@@ -288,16 +288,18 @@ body text rarely changes between immediate attempts.
 responses can reuse the connection. With `body_contains`, at most 64 KiB is
 inspected; one extra byte detects truncation. If the expected text is not found
 and the response was larger than the inspected prefix, the diagnostic says the
-body was truncated and names the 65,536-byte limit. Raw bodies and header values
-are never persisted or included in diagnostics.
+body was truncated and names the 65,536-byte limit. Raw bodies, configured
+assertion values, and response header values are never persisted or included in
+diagnostics.
 
-**Diagnostics** are actionable and do not leak payloads, for example:
+**Diagnostics** are actionable and do not leak payloads or configured secrets,
+for example:
 
 ```text
 expected HTTP status 200 or 2xx, received 503
 response header "Content-Type" did not match expected value
 response header "X-Request-Id" was missing
-response body did not contain expected text "\"status\":\"healthy\""
+response body did not contain the configured expected text
 expected body text was not found within the first 65536 bytes; response body was truncated for inspection
 ```
 

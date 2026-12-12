@@ -339,8 +339,11 @@ The same convention is used for P50, P75, P90, and P95.
 - Config validation: strict YAML errors, empty lists/strings, duplicates,
   status classes, header names/values, and backward-compatible legacy files
 - Store: `CHECK_FAILED` persistence, migration from the prior schema with rows,
-  indexes, and foreign keys preserved, and checks-only configuration changes
-  preserving monitor state
+  indexes, foreign keys, and the AUTOINCREMENT high-water mark preserved,
+  empty-database and repeated migration, rollback after a failed migration, and
+  checks-only configuration changes preserving monitor state
+- Security: a sentinel configured as `body_contains` never appears in probe
+  diagnostics, persisted check results, incident causes, or application logs
 - Concurrency verification with atomic counters
 - Start idempotency, shutdown-before-start, draining, duplicate/concurrent shutdown, cancellation-with-results, submit-after-shutdown, submit-before-start, cancel-then-shutdown collector termination, zero-worker clamping, and goroutine lifecycle
 - `cmd/pulsecheck` signal watcher: first signal cancels, second force-exits with 130, and `done` stops the watcher without exiting
@@ -360,8 +363,11 @@ The same convention is used for P50, P75, P90, and P95.
 - Redirects are limited to 10 to prevent infinite loops.
 - Response bodies are read through a bounded `io.LimitReader`: 1 KiB when no
   body assertion is configured, and 64 KiB when `body_contains` is set.
-- Raw response bodies and header values are never persisted or copied into
-  diagnostics, so assertions cannot leak response payloads.
+- Raw response bodies, response header values, and configured assertion values
+  are never persisted or copied into diagnostics, so assertions cannot leak
+  response payloads or secrets.
+- Assertion diagnostics identify the failing assertion without echoing the
+  configured `body_contains` literal or expected header value.
 
 ### Response-body limits
 

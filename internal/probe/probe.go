@@ -271,8 +271,8 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int, checks Che
 					"expected body text was not found within the first %d bytes; response body was truncated for inspection",
 					maxBodyInspection))
 			}
-			return finish(StatusCheckFailed, fmt.Sprintf(
-				"response body did not contain expected text %q", checks.BodyContains))
+			return finish(StatusCheckFailed,
+				"response body did not contain the configured expected text")
 		}
 	}
 
