@@ -56,6 +56,39 @@ func TestRunMonitorValidate(t *testing.T) {
 	}
 }
 
+func TestRunMonitorValidateDoesNotPrintSecrets(t *testing.T) {
+	const (
+		headerVal = "CLI_HEADER_SENTINEL_42"
+		password  = "CLI_PASSWORD_SENTINEL_42"
+		stateFile = "validate-secret.db"
+	)
+	body := fmt.Sprintf(`state_file: %s
+monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+    request_headers:
+      X-Api-Key: %s
+    auth:
+      type: basic
+      username: alice
+      password: %s
+`, stateFile, headerVal, password)
+	path := writeMonitorFile(t, body)
+
+	var stdout, stderr bytes.Buffer
+	code := runMonitor([]string{"-config", path, "-validate"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	for _, secret := range []string{headerVal, password} {
+		if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Errorf("validate output leaked %q: stdout=%q stderr=%q", secret, stdout.String(), stderr.String())
+		}
+	}
+}
+
 func TestRunMonitorValidateCountsDisabled(t *testing.T) {
 	path := writeMonitorFile(t, `state_file: state.db
 monitors:
