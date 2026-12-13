@@ -186,9 +186,9 @@ func TestLoadRejectsBadDocuments(t *testing.T) {
     url: https://example.com/
     interval: 30s
     timeout: 5s
-    method: GET
+    bogus_field: true
 `,
-			want: "field method not found",
+			want: "field bogus_field not found",
 		},
 		{
 			name: "duplicate top-level key",

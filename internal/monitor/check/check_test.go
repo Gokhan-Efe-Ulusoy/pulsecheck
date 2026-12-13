@@ -2,6 +2,7 @@ package check
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -153,6 +154,91 @@ func TestCheckPassesAssertions(t *testing.T) {
 	})
 	if res.Status != exec.StatusUp {
 		t.Fatalf("Status = %q, want UP (%+v)", res.Status, res)
+	}
+}
+
+// TestCheckForwardsRequestSpec verifies that the check adapter passes the
+// configured method, headers, body, and authentication to the shared probe and
+// evaluates JSON assertions with CHECK_FAILED classification.
+func TestCheckForwardsRequestSpec(t *testing.T) {
+	var (
+		method  string
+		header  string
+		body    string
+		auth    string
+		content string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method = r.Method
+		header = r.Header.Get("X-Api-Key")
+		auth = r.Header.Get("Authorization")
+		content = r.Header.Get("Content-Type")
+		data, _ := io.ReadAll(r.Body)
+		body = string(data)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy"}`))
+	}))
+	defer server.Close()
+
+	checker := newChecker()
+	defer checker.Close()
+
+	assertion, err := probe.NewJSONAssertion("status", probe.JSONEquals, false,
+		probe.JSONValue{Kind: probe.JSONString, String: "healthy"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := checker.Check(context.Background(), exec.Job{
+		MonitorID: "m",
+		URL:       server.URL,
+		Timeout:   time.Second,
+		Request: probe.RequestSpec{
+			Method:      http.MethodPost,
+			Headers:     []probe.RequestHeader{{Name: "X-Api-Key", Value: "key"}},
+			Body:        []byte(`{"ping":true}`),
+			HasBody:     true,
+			ContentType: "application/json",
+			Auth:        probe.Auth{Kind: probe.AuthBearer, Token: "token"},
+		},
+		Checks: probe.Checks{JSON: []probe.JSONAssertion{assertion}},
+	})
+	if res.Status != exec.StatusUp {
+		t.Fatalf("Status = %q, want UP (%+v)", res.Status, res)
+	}
+	if method != http.MethodPost || header != "key" || auth != "Bearer token" || content != "application/json" {
+		t.Errorf("request = %q %q %q %q, want the configured request", method, header, auth, content)
+	}
+	if body != `{"ping":true}` {
+		t.Errorf("body = %q, want the configured literal body", body)
+	}
+}
+
+func TestCheckJSONAssertionFailureIsCheckFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"down"}`))
+	}))
+	defer server.Close()
+
+	checker := newChecker()
+	defer checker.Close()
+
+	assertion, err := probe.NewJSONAssertion("status", probe.JSONEquals, false,
+		probe.JSONValue{Kind: probe.JSONString, String: "healthy"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := checker.Check(context.Background(), exec.Job{
+		MonitorID: "m",
+		URL:       server.URL,
+		Timeout:   time.Second,
+		Checks:    probe.Checks{JSON: []probe.JSONAssertion{assertion}},
+	})
+	if res.Status != exec.StatusCheckFailed {
+		t.Fatalf("Status = %q, want CHECK_FAILED (%+v)", res.Status, res)
+	}
+	if res.Status.OK() {
+		t.Error("CHECK_FAILED must not be healthy")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -55,6 +56,7 @@ type Monitor struct {
 	Timeout  time.Duration
 	Retries  int
 	Enabled  bool
+	Request  probe.RequestSpec
 	Checks   probe.Checks
 }
 
@@ -86,14 +88,19 @@ type rawConfig struct {
 }
 
 type rawMonitor struct {
-	ID       *string    `yaml:"id"`
-	Name     *string    `yaml:"name"`
-	URL      *string    `yaml:"url"`
-	Interval Duration   `yaml:"interval"`
-	Timeout  Duration   `yaml:"timeout"`
-	Retries  *int       `yaml:"retries"`
-	Enabled  *bool      `yaml:"enabled"`
-	Checks   *rawChecks `yaml:"checks"`
+	ID             *string        `yaml:"id"`
+	Name           *string        `yaml:"name"`
+	URL            *string        `yaml:"url"`
+	Interval       Duration       `yaml:"interval"`
+	Timeout        Duration       `yaml:"timeout"`
+	Retries        *int           `yaml:"retries"`
+	Enabled        *bool          `yaml:"enabled"`
+	Method         *string        `yaml:"method"`
+	RequestHeaders requestHeaders `yaml:"request_headers"`
+	Body           requestBody    `yaml:"body"`
+	ContentType    *string        `yaml:"content_type"`
+	Auth           *rawAuth       `yaml:"auth"`
+	Checks         *rawChecks     `yaml:"checks"`
 }
 
 // rawChecks keeps YAML decoding separate from the probe's assertion model.
@@ -104,6 +111,7 @@ type rawChecks struct {
 	ExpectedStatus statusExpectations `yaml:"expected_status"`
 	BodyContains   bodyText           `yaml:"body_contains"`
 	Headers        headerExpectations `yaml:"headers"`
+	JSON           jsonAssertions     `yaml:"json"`
 }
 
 func (r *rawChecks) toChecks() probe.Checks {
@@ -119,6 +127,9 @@ func (r *rawChecks) toChecks() probe.Checks {
 	}
 	if r.Headers.set {
 		checks.Headers = r.Headers.entries
+	}
+	if r.JSON.set {
+		checks.JSON = r.JSON.entries
 	}
 	return checks
 }
@@ -304,14 +315,17 @@ func Parse(r io.Reader) (*Config, error) {
 		return nil, fmt.Errorf("config: decode second document: %w", err)
 	}
 
-	cfg := applyDefaults(&raw)
+	cfg, err := applyDefaults(&raw)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
-func applyDefaults(raw *rawConfig) *Config {
+func applyDefaults(raw *rawConfig) (*Config, error) {
 	cfg := &Config{
 		Workers:          DefaultWorkers,
 		QueueSize:        len(raw.Monitors),
@@ -340,7 +354,8 @@ func applyDefaults(raw *rawConfig) *Config {
 	}
 
 	cfg.Monitors = make([]Monitor, 0, len(raw.Monitors))
-	for _, m := range raw.Monitors {
+	var requestProblems []error
+	for i, m := range raw.Monitors {
 		monitor := Monitor{
 			Interval: time.Duration(m.Interval),
 			Timeout:  time.Duration(m.Timeout),
@@ -367,9 +382,17 @@ func applyDefaults(raw *rawConfig) *Config {
 		if m.Checks != nil {
 			monitor.Checks = m.Checks.toChecks()
 		}
+		request, err := requestSpecFromRaw(m)
+		if err != nil {
+			requestProblems = append(requestProblems, fmt.Errorf("monitors[%d].request: %w", i, err))
+		}
+		monitor.Request = request
 		cfg.Monitors = append(cfg.Monitors, monitor)
 	}
-	return cfg
+	if len(requestProblems) > 0 {
+		return nil, errors.Join(requestProblems...)
+	}
+	return cfg, nil
 }
 
 // Validate checks every field and returns all problems joined together.
@@ -432,6 +455,13 @@ func (c *Config) Validate() error {
 		if m.Retries < 0 {
 			add("%s.retries must not be negative", prefix)
 		}
+		if err := m.Request.Validate(); err != nil {
+			add("%s.request: %v", prefix, err)
+		}
+		if m.Request.MethodOrDefault() == http.MethodHead &&
+			(m.Checks.BodyContains != "" || len(m.Checks.JSON) > 0) {
+			add("%s.checks: response body assertions are not supported with method HEAD", prefix)
+		}
 		if err := validateChecks(m.Checks); err != nil {
 			add("%s.checks: %v", prefix, err)
 		}
@@ -488,6 +518,15 @@ func validateChecks(checks probe.Checks) error {
 			problems = append(problems, fmt.Errorf("duplicate header %q (names are case-insensitive)", header.Name))
 		}
 		seenHeaders[key] = struct{}{}
+	}
+
+	if len(checks.JSON) > probe.MaxJSONAssertions {
+		problems = append(problems, fmt.Errorf("json must contain at most %d assertions", probe.MaxJSONAssertions))
+	}
+	for i, assertion := range checks.JSON {
+		if err := assertion.Validate(); err != nil {
+			problems = append(problems, fmt.Errorf("json[%d]: %w", i, err))
+		}
 	}
 
 	if len(problems) == 0 {

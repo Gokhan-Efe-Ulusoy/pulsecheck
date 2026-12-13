@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/exec"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/executor"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/probe"
 )
 
 var base = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -211,6 +213,47 @@ func start(t *testing.T, s *Scheduler, runner *fakeRunner, handle func(exec.Resu
 }
 
 func noopHandle(exec.Result) error { return nil }
+
+// TestSubmittedJobCarriesRequestAndChecks guards the scheduler-to-executor
+// boundary: a monitor's request specification and assertions must reach the
+// probe unchanged.
+func TestSubmittedJobCarriesRequestAndChecks(t *testing.T) {
+	clock := newFakeClock(base)
+	m := monitor("api", time.Minute)
+	m.Request = probe.RequestSpec{
+		Method:      http.MethodPost,
+		Headers:     []probe.RequestHeader{{Name: "X-Api-Key", Value: "secret"}},
+		Body:        []byte(`{"status":"ok"}`),
+		HasBody:     true,
+		ContentType: "application/json",
+		Auth:        probe.Auth{Kind: probe.AuthBearer, Token: "token"},
+	}
+	m.Checks = probe.Checks{
+		JSON: []probe.JSONAssertion{{Path: "status", Op: probe.JSONExists, Exists: true}},
+	}
+	s := New([]config.Monitor{m}, clock)
+	runner := newFakeRunner()
+	cancel, done := start(t, s, runner, noopHandle)
+
+	job := waitJob(t, runner.jobCh)
+	if job.Request.Method != http.MethodPost || !job.Request.HasBody || job.Request.ContentType != "application/json" {
+		t.Errorf("Request = %#v, want the configured POST body", job.Request)
+	}
+	if len(job.Request.Headers) != 1 || job.Request.Headers[0].Name != "X-Api-Key" {
+		t.Errorf("Headers = %#v, want the configured header", job.Request.Headers)
+	}
+	if job.Request.Auth.Kind != probe.AuthBearer || job.Request.Auth.Token != "token" {
+		t.Errorf("Auth = %#v, want the configured bearer token", job.Request.Auth)
+	}
+	if len(job.Checks.JSON) != 1 || job.Checks.JSON[0].Path != "status" {
+		t.Errorf("Checks.JSON = %#v, want the configured assertion", job.Checks.JSON)
+	}
+
+	cancel()
+	if err := waitDone(t, done); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
 
 func TestInitialChecksAreImmediateAndOrdered(t *testing.T) {
 	clock := newFakeClock(base)

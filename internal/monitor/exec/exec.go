@@ -32,6 +32,10 @@ type Job struct {
 	Timeout   time.Duration
 	Retries   int
 	DueAt     time.Time
+	// Request carries the optional HTTP method, headers, body, and
+	// authentication for this monitor. The zero value is a GET request,
+	// preserving the original behavior.
+	Request probe.RequestSpec
 	// Checks carries the optional application-level assertions for this
 	// monitor. The zero value performs no additional checks.
 	Checks probe.Checks
