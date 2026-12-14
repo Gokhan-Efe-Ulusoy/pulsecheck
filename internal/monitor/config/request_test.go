@@ -173,6 +173,62 @@ func TestLoadRequestHeaderErrors(t *testing.T) {
 			"use the auth block",
 		},
 		{
+			"reserved te",
+			`    request_headers:
+      TE: trailers
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved keep-alive",
+			`    request_headers:
+      Keep-Alive: timeout=5
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved proxy-connection",
+			`    request_headers:
+      Proxy-Connection: keep-alive
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved proxy-authenticate",
+			`    request_headers:
+      Proxy-Authenticate: Basic
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved connection",
+			`    request_headers:
+      Connection: close
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved transfer-encoding",
+			`    request_headers:
+      Transfer-Encoding: chunked
+`,
+			"Transfer-Encoding header is set automatically",
+		},
+		{
+			"reserved trailer",
+			`    request_headers:
+      Trailer: X-Custom
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
+			"reserved upgrade",
+			`    request_headers:
+      Upgrade: websocket
+`,
+			"hop-by-hop headers are not configurable",
+		},
+		{
 			"missing env variable",
 			`    request_headers:
       X-Api-Key: env:PULSECHECK_TEST_MISSING_VARIABLE

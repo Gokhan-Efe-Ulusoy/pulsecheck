@@ -319,6 +319,70 @@ func TestProbe_CheckRequest_Redirects(t *testing.T) {
 			t.Errorf("target hits = %d, want 0", got)
 		}
 	})
+
+	t.Run("custom user-agent on cross-host redirect is refused", func(t *testing.T) {
+		var targetHits int32
+		var targetUA string
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&targetHits, 1)
+			targetUA = r.Header.Get("User-Agent")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+		}))
+		defer origin.Close()
+
+		const secretUA = "SECRET_USER_AGENT_VALUE"
+		spec := RequestSpec{Headers: []RequestHeader{{Name: "User-Agent", Value: secretUA}}}
+		result := NewProbe(5*time.Second).CheckRequest(context.Background(), origin.URL, 0, spec, Checks{})
+		if result.Status != StatusUnreachable {
+			t.Fatalf("Status = %q, want UNREACHABLE (%+v)", result.Status, result)
+		}
+		if !strings.Contains(result.Error, "refusing to follow cross-host redirect") {
+			t.Errorf("Error = %q, want a cross-host refusal", result.Error)
+		}
+		if targetUA == secretUA {
+			t.Errorf("target received custom User-Agent %q, should have been blocked", secretUA)
+		}
+		if got := atomic.LoadInt32(&targetHits); got != 0 {
+			t.Errorf("target hits = %d, want 0", got)
+		}
+	})
+
+	t.Run("referer is stripped on cross-host redirect without credentials", func(t *testing.T) {
+		var targetHits int32
+		var targetReferer string
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&targetHits, 1)
+			targetReferer = r.Header.Get("Referer")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/final", http.StatusFound)
+		}))
+		defer origin.Close()
+
+		// No auth, no custom headers, no body - cross-host redirect should be followed
+		// but Referer must not leak the original URL with query parameters
+		result := NewProbe(5*time.Second).CheckRequest(context.Background(), origin.URL+"?token=SECRET_QUERY", 0, RequestSpec{}, Checks{})
+		if result.Status != StatusUp {
+			t.Fatalf("Status = %q, want UP (%+v)", result.Status, result)
+		}
+		if got := atomic.LoadInt32(&targetHits); got != 1 {
+			t.Errorf("target hits = %d, want 1", got)
+		}
+		if targetReferer != "" {
+			t.Errorf("target received Referer %q, want empty (Referer must be stripped on cross-host redirect)", targetReferer)
+		}
+		if strings.Contains(targetReferer, "SECRET_QUERY") {
+			t.Errorf("target Referer leaked query parameter")
+		}
+	})
 }
 
 func TestProbe_CheckRequest_RedactsSecretsFromErrors(t *testing.T) {
@@ -494,5 +558,79 @@ func TestRedactSecrets(t *testing.T) {
 	}
 	if got := redactSecrets("plain", nil); got != "plain" {
 		t.Errorf("redactSecrets() = %q, want unchanged", got)
+	}
+}
+
+func TestProbe_CheckRequest_RejectsHopByHopHeaders(t *testing.T) {
+	hopByHopHeaders := []string{
+		"TE",
+		"Keep-Alive",
+		"Proxy-Connection",
+		"Proxy-Authenticate",
+		"Connection",
+		"Transfer-Encoding",
+		"Trailer",
+		"Upgrade",
+	}
+	for _, h := range hopByHopHeaders {
+		t.Run(h, func(t *testing.T) {
+			spec := RequestSpec{
+				Method:  http.MethodGet,
+				Headers: []RequestHeader{{Name: h, Value: "test-value"}},
+			}
+			err := spec.Validate()
+			if err == nil {
+				t.Fatalf("Validate() = nil, want error for hop-by-hop header %q", h)
+			}
+			if !strings.Contains(err.Error(), "hop-by-hop headers are not configurable") && !strings.Contains(err.Error(), "not allowed") {
+				t.Errorf("Error = %q, want hop-by-hop rejection message", err.Error())
+			}
+		})
+	}
+}
+
+func TestProbe_CheckRequest_JSONAssertionLimit(t *testing.T) {
+	// 64 assertions should be accepted
+	assertions64 := make([]JSONAssertion, MaxJSONAssertions)
+	for i := range assertions64 {
+		assertions64[i] = mustJSONAssertion(t, fmt.Sprintf("k%d", i), JSONExists, true, JSONValue{}, "")
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	result := NewProbe(5*time.Second).CheckRequest(context.Background(), server.URL, 0, RequestSpec{}, Checks{JSON: assertions64})
+	if result.Status != StatusUp && result.Status != StatusCheckFailed {
+		// StatusUp if assertions pass, StatusCheckFailed if they fail - but NOT StatusUnreachable from limit
+		t.Fatalf("Status = %q, want UP or CHECK_FAILED (not UNREACHABLE)", result.Status)
+	}
+
+	// 65 assertions should be rejected at probe level (before network call)
+	assertions65 := make([]JSONAssertion, MaxJSONAssertions+1)
+	for i := range assertions65 {
+		assertions65[i] = mustJSONAssertion(t, fmt.Sprintf("k%d", i), JSONExists, true, JSONValue{}, "")
+	}
+
+	// Use a server that would fail if called, to verify the probe doesn't reach it
+	var hits int32
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server2.Close()
+
+	result = NewProbe(5*time.Second).CheckRequest(context.Background(), server2.URL, 0, RequestSpec{}, Checks{JSON: assertions65})
+	if result.Status != StatusUnreachable {
+		t.Fatalf("Status = %q, want UNREACHABLE for too many assertions", result.Status)
+	}
+	if !strings.Contains(result.Error, "too many JSON assertions") {
+		t.Errorf("Error = %q, want assertion limit error", result.Error)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("server hits = %d, want 0 (request should not reach network)", got)
 	}
 }

@@ -20,6 +20,10 @@ const (
 
 	// MaxRequestHeaders bounds the number of custom request headers per monitor.
 	MaxRequestHeaders = 64
+
+	// defaultUserAgent is the User-Agent applied when no custom header
+	// overrides it. It is not treated as sensitive data during redirects.
+	defaultUserAgent = "PulseCheck/0.1.0"
 )
 
 // AuthKind identifies the configured request authentication mechanism.
@@ -249,16 +253,23 @@ func ValidateHeaderValue(name, value string) error {
 
 // reservedRequestHeaders are names that configuration must not set directly.
 // They are either derived by net/http or reserved for a dedicated field.
+// Hop-by-hop headers per RFC 7230 Section 6.1 plus Expect (which is also
+// hop-by-hop in practice) are rejected because they cannot be meaningfully
+// set by the caller and would be stripped or overridden by the transport.
 var reservedRequestHeaders = map[string]string{
 	"host":                "the Host header is derived from the URL",
 	"content-length":      "the Content-Length header is set automatically",
 	"transfer-encoding":   "the Transfer-Encoding header is set automatically",
 	"connection":          "hop-by-hop headers are not configurable",
+	"keep-alive":          "hop-by-hop headers are not configurable",
+	"proxy-connection":    "hop-by-hop headers are not configurable",
 	"trailer":             "hop-by-hop headers are not configurable",
 	"upgrade":             "hop-by-hop headers are not configurable",
 	"expect":              "hop-by-hop headers are not configurable",
-	"authorization":       "use the auth block instead of a raw Authorization header",
+	"te":                  "hop-by-hop headers are not configurable",
+	"proxy-authenticate":  "hop-by-hop headers are not configurable",
 	"proxy-authorization": "proxy authentication is not supported",
+	"authorization":       "use the auth block instead of a raw Authorization header",
 	"content-type":        "use content_type instead of a raw Content-Type header",
 }
 
@@ -355,7 +366,7 @@ func (p *Probe) newRequest(ctx context.Context, target string, spec RequestSpec)
 		return nil, err
 	}
 
-	req.Header.Set("User-Agent", "PulseCheck/0.1.0")
+	req.Header.Set("User-Agent", defaultUserAgent)
 	for _, header := range spec.Headers {
 		req.Header.Set(header.Name, header.Value)
 	}

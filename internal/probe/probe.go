@@ -124,6 +124,12 @@ func NewProbe(timeout time.Duration) *Probe {
 				if req.URL.Host != origin.URL.Host && sensitive {
 					return fmt.Errorf("refusing to follow cross-host redirect to %s while request credentials or custom headers are configured", req.URL.Host)
 				}
+				if req.URL.Host != origin.URL.Host {
+					// Cross-host redirect without sensitive data: strip Referer to
+					// avoid leaking the original URL (including query parameters)
+					// to the target host.
+					req.Header.Del("Referer")
+				}
 				return nil
 			},
 		},
@@ -153,6 +159,16 @@ func (p *Probe) CheckRequest(ctx context.Context, url string, retries int, spec 
 			result.Error = redactSecrets(result.Error, spec.Secrets())
 		}
 		return result
+	}
+
+	if len(checks.JSON) > MaxJSONAssertions {
+		return finish(&Result{
+			URL:       url,
+			Status:    StatusUnreachable,
+			Attempts:  0,
+			CheckedAt: time.Now(),
+			Error:     fmt.Sprintf("too many JSON assertions: %d > %d", len(checks.JSON), MaxJSONAssertions),
+		})
 	}
 
 	if err := spec.Validate(); err != nil {
@@ -416,6 +432,12 @@ func transportErrorText(target string, err error, secrets []string) string {
 // original request to another host. Any authentication header, custom header,
 // cookie, or non-empty body is treated as sensitive because custom headers and
 // bodies can carry application secrets.
+//
+// Headers that are automatically managed by net/http (Host, Content-Length,
+// Transfer-Encoding, hop-by-hop headers, Authorization, Proxy-Authorization,
+// Content-Type) are not considered sensitive because they cannot carry
+// user-configured secrets. The default User-Agent set by the probe is also
+// not considered sensitive; only a user-overridden User-Agent is.
 func requestCarriesSensitiveData(req *http.Request) bool {
 	if req == nil {
 		return false
@@ -425,10 +447,26 @@ func requestCarriesSensitiveData(req *http.Request) bool {
 		req.Header.Get("Cookie") != "" {
 		return true
 	}
+	// Headers that are not user-configurable (reserved by net/http or the
+	// request spec) are not considered sensitive. Everything else is.
+	reserved := map[string]bool{
+		"host":                true,
+		"content-length":      true,
+		"transfer-encoding":   true,
+		"connection":          true,
+		"trailer":             true,
+		"upgrade":             true,
+		"expect":              true,
+		"authorization":       true,
+		"proxy-authorization": true,
+		"content-type":        true,
+	}
 	for name := range req.Header {
-		switch strings.ToLower(name) {
-		case "user-agent", "content-type":
-		default:
+		lower := strings.ToLower(name)
+		if !reserved[lower] {
+			if lower == "user-agent" && req.Header.Get(name) == defaultUserAgent {
+				continue // default UA is not sensitive
+			}
 			return true
 		}
 	}
