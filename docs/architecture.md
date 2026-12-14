@@ -167,9 +167,12 @@ mechanism is intentionally narrow; a future secret provider can resolve the
 same fields at load time without changing `exec.Job` or `probe.RequestSpec`.
 
 **Redirects.** The client follows at most 10 redirects. If the original request
-carries authentication, a custom header, a cookie, or a non-empty body, a
-cross-host (including port) redirect or an HTTPS-to-HTTP downgrade is refused
-with `UNREACHABLE` rather than forwarding the secret. Same-origin redirects keep
+carries authentication, a custom header (including a custom `User-Agent`), a
+cookie, or a non-empty body, a cross-host (including port) redirect or an
+HTTPS-to-HTTP downgrade is refused with `UNREACHABLE` rather than forwarding the
+secret. A cross-host redirect that is allowed (no sensitive data) has its
+automatically generated `Referer` header removed, so the original URL, path, and
+query parameters are never disclosed to the new host. Same-origin redirects keep
 the standard `net/http` semantics, including the 301/302/303 method change and
 the 307/308 replayed method and body.
 
@@ -499,8 +502,9 @@ The same convention is used for P50, P75, P90, and P95.
 - No user input is executed as code.
 - URL validation restricts targets to `http` and `https` schemes, requires a host, and rejects userinfo. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
 - Query strings are supported for monitoring, but transport diagnostics never persist the target URL or its query values; the error category and hostname are retained.
-- Redirects are limited to 10 to prevent infinite loops. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while authentication, custom headers, cookies, or a request body are present, so credentials are never forwarded to an unrelated host.
-- Request bodies are limited to 64 KiB and custom request headers to 64 per monitor. Header values are rejected if they contain control characters or surrounding whitespace; reserved names (`Host`, `Content-Length`, `Transfer-Encoding`, hop-by-hop headers, `Authorization`, `Content-Type`) cannot be supplied as raw custom headers.
+- Redirects are limited to 10 to prevent infinite loops. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while authentication, custom headers (including a custom `User-Agent`), cookies, or a request body are present, so credentials are never forwarded to an unrelated host. An allowed cross-host redirect drops the `Referer` header so the original URL and query string are not disclosed.
+- Request bodies are limited to 64 KiB and custom request headers to 64 per monitor. Header values are rejected if they contain control characters or surrounding whitespace; reserved names (`Host`, `Content-Length`, `Transfer-Encoding`, hop-by-hop headers such as `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Proxy-Authenticate`, `Authorization`, `Content-Type`) cannot be supplied as raw custom headers.
+- JSON assertions are capped at 64 at both the configuration layer and the probe boundary, so a programmatic caller cannot bypass the limit; an oversized assertion set fails deterministically before any network request.
 - Basic and Bearer authentication are mutually exclusive. URL userinfo is rejected. Credentials may be literal YAML values or resolved from the environment with `env:NAME`; resolution errors name the variable, never its value.
 - Secrets are held only in memory. They are not written to SQLite and are redacted from probe errors, incident causes, application logs, and `-validate` output. `Auth` and `RequestHeader` provide redacting `String`/`GoString` methods.
 - Response bodies are read through a bounded `io.LimitReader`: 1 KiB when no

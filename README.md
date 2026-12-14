@@ -284,11 +284,14 @@ model is designed so a future secret provider can resolve the same fields
 without changing monitors.
 
 **Redirects.** At most 10 redirects are followed. When authentication, a custom
-header, a cookie, or a non-empty body is present, a redirect to a different
-host:port or an HTTPS-to-HTTP downgrade is refused and reported as
-`UNREACHABLE`; the secret is not forwarded. Same-origin redirects follow normal
-`net/http` rules: `301`, `302`, and `303` may change a non-`HEAD` request to
-`GET` and drop the body, while `307` and `308` replay the method and body.
+header (including a custom `User-Agent`), a cookie, or a non-empty body is
+present, a redirect to a different host:port or an HTTPS-to-HTTP downgrade is
+refused and reported as `UNREACHABLE`; the secret is not forwarded. When a
+cross-host redirect is followed without sensitive data, the automatically
+generated `Referer` header is removed so the original URL, path, and query
+parameters are not disclosed to the new host. Same-origin redirects follow
+normal `net/http` rules: `301`, `302`, and `303` may change a non-`HEAD` request
+to `GET` and drop the body, while `307` and `308` replay the method and body.
 
 #### Configuration synchronization
 
@@ -768,7 +771,7 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
   Secrets are never persisted, logged, or printed in diagnostics.
 - **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
 - **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
-- **Redirect limit** — at most 10 redirects are followed. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while credentials, custom headers, cookies, or a request body are present
+- **Redirect limit** — at most 10 redirects are followed. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while credentials, custom headers (including a custom `User-Agent`), cookies, or a request body are present. Allowed cross-host redirects drop the `Referer` header so the original URL and query string are not disclosed
 - **Bounded body read** — at most 1 KiB of each response body is drained when no body assertion is configured, 64 KiB is inspected for `body_contains`, and at most 1 MiB is buffered for JSON assertions. One extra byte detects truncation; matches beyond the text prefix are not found and the diagnostic says so. Latency is sampled before the body read, so the caps never inflate a single measurement
 - **Request limits** — request bodies are limited to 64 KiB and custom request
   headers to 64 per monitor
