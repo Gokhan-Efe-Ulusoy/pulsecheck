@@ -74,11 +74,13 @@ type Checks struct {
 	ExpectedStatus []StatusExpectation
 	BodyContains   string
 	Headers        []HeaderExpectation
+	JSON           []JSONAssertion
 }
 
 // Empty reports whether no assertion is configured.
 func (c Checks) Empty() bool {
-	return len(c.ExpectedStatus) == 0 && c.BodyContains == "" && len(c.Headers) == 0
+	return len(c.ExpectedStatus) == 0 && c.BodyContains == "" &&
+		len(c.Headers) == 0 && len(c.JSON) == 0
 }
 
 type Probe struct {
@@ -111,6 +113,23 @@ func NewProbe(timeout time.Duration) *Probe {
 				if len(via) >= 10 {
 					return fmt.Errorf("stopped after 10 redirects")
 				}
+				if len(via) == 0 {
+					return nil
+				}
+				origin := via[0]
+				sensitive := requestCarriesSensitiveData(origin)
+				if origin.URL.Scheme == "https" && req.URL.Scheme == "http" && sensitive {
+					return fmt.Errorf("refusing to follow HTTPS-to-HTTP redirect to %s while request credentials or custom headers are configured", req.URL.Host)
+				}
+				if req.URL.Host != origin.URL.Host && sensitive {
+					return fmt.Errorf("refusing to follow cross-host redirect to %s while request credentials or custom headers are configured", req.URL.Host)
+				}
+				if req.URL.Host != origin.URL.Host {
+					// Cross-host redirect without sensitive data: strip Referer to
+					// avoid leaking the original URL (including query parameters)
+					// to the target host.
+					req.Header.Del("Referer")
+				}
 				return nil
 			},
 		},
@@ -123,10 +142,44 @@ func (p *Probe) Check(ctx context.Context, url string, retries int) *Result {
 	return p.CheckWith(ctx, url, retries, Checks{})
 }
 
-// CheckWith performs one probe and evaluates the optional application-level
-// assertions. Evaluation order is transport, HTTP status, headers, body, so
-// the first failed assertion is returned with a deterministic diagnostic.
+// CheckWith performs one GET probe with the optional application-level
+// assertions. It preserves the original signature for callers that do not need
+// a custom request specification.
 func (p *Probe) CheckWith(ctx context.Context, url string, retries int, checks Checks) *Result {
+	return p.CheckRequest(ctx, url, retries, RequestSpec{}, checks)
+}
+
+// CheckRequest performs one probe with a shared request specification and
+// evaluates the optional application-level assertions. Evaluation order is
+// transport, HTTP status, headers, body text, then JSON, so the first failed
+// assertion is returned with a deterministic diagnostic.
+func (p *Probe) CheckRequest(ctx context.Context, url string, retries int, spec RequestSpec, checks Checks) *Result {
+	finish := func(result *Result) *Result {
+		if result != nil {
+			result.Error = redactSecrets(result.Error, spec.Secrets())
+		}
+		return result
+	}
+
+	if len(checks.JSON) > MaxJSONAssertions {
+		return finish(&Result{
+			URL:       url,
+			Status:    StatusUnreachable,
+			Attempts:  0,
+			CheckedAt: time.Now(),
+			Error:     fmt.Sprintf("too many JSON assertions: %d > %d", len(checks.JSON), MaxJSONAssertions),
+		})
+	}
+
+	if err := spec.Validate(); err != nil {
+		return finish(&Result{
+			URL:       url,
+			Status:    StatusUnreachable,
+			Attempts:  0,
+			CheckedAt: time.Now(),
+			Error:     "invalid request configuration: " + err.Error(),
+		})
+	}
 	if retries < 0 {
 		retries = 0
 	}
@@ -137,7 +190,7 @@ func (p *Probe) CheckWith(ctx context.Context, url string, retries int, checks C
 	for attempt := 1; attempt <= retries+1; attempt++ {
 		select {
 		case <-ctx.Done():
-			return &Result{
+			return finish(&Result{
 				URL:             url,
 				Status:          StatusUnreachable,
 				LatencyMS:       0,
@@ -145,23 +198,23 @@ func (p *Probe) CheckWith(ctx context.Context, url string, retries int, checks C
 				Attempts:        attempt - 1,
 				CheckedAt:       time.Now(),
 				Error:           ctx.Err().Error(),
-			}
+			})
 		default:
 		}
 
-		result := p.doCheck(ctx, url, attempt, checks)
+		result := p.doCheck(ctx, url, attempt, spec, checks)
 		lastResult = result
 
 		if result.Status == StatusUp {
 			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
-			return result
+			return finish(result)
 		}
 
 		if !shouldRetry(result) || attempt >= retries+1 {
 			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
-			return result
+			return finish(result)
 		}
 
 		backoff := time.Duration(attempt) * 200 * time.Millisecond
@@ -172,17 +225,17 @@ func (p *Probe) CheckWith(ctx context.Context, url string, retries int, checks C
 			result.TotalDurationMS = millis(time.Since(startTotal))
 			result.Attempts = attempt
 			result.Error = ctx.Err().Error()
-			return result
+			return finish(result)
 		case <-timer.C:
 		}
 	}
 
 	lastResult.TotalDurationMS = millis(time.Since(startTotal))
-	return lastResult
+	return finish(lastResult)
 }
 
-func (p *Probe) doCheck(ctx context.Context, url string, attempt int, checks Checks) *Result {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (p *Probe) doCheck(ctx context.Context, url string, attempt int, spec RequestSpec, checks Checks) *Result {
+	req, err := p.newRequest(ctx, url, spec)
 	if err != nil {
 		return &Result{
 			URL:       url,
@@ -190,18 +243,16 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int, checks Che
 			LatencyMS: 0,
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     transportErrorText(url, err),
+			Error:     transportErrorText(url, err, spec.Secrets()),
 		}
 	}
-
-	req.Header.Set("User-Agent", "PulseCheck/0.1.0")
 
 	start := time.Now()
 	resp, err := p.client.Do(req)
 	latency := time.Since(start)
 
 	if err != nil {
-		return classifyError(url, err, latency, attempt)
+		return classifyError(url, err, latency, attempt, spec.Secrets())
 	}
 	defer resp.Body.Close()
 
@@ -255,32 +306,57 @@ func (p *Probe) doCheck(ctx context.Context, url string, attempt int, checks Che
 		}
 	}
 
-	// 3. Body assertion. The inspected prefix is bounded and the raw body is
-	// never retained or included in a diagnostic.
-	if checks.BodyContains != "" {
+	// 3. Response-body assertions. The inspected prefix is bounded and the raw
+	// body is never retained or included in a diagnostic. Body text and JSON
+	// share one read so a response is consumed at most once.
+	if checks.BodyContains != "" || len(checks.JSON) > 0 {
 		bodyInspected = true
-		found, truncated, readErr := bodyContains(resp.Body, checks.BodyContains)
+		limit := maxBodyInspection
+		if len(checks.JSON) > 0 {
+			limit = MaxJSONBodyBytes
+		}
+		data, truncated, readErr := readPrefix(resp.Body, limit)
 		if readErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return finish(StatusUnreachable, ctxErr.Error())
 			}
 			return finish(StatusUnreachable, "reading response body: "+readErr.Error())
 		}
-		if !found {
+
+		if checks.BodyContains != "" {
+			prefix := data
+			bodyTruncated := truncated
+			if len(prefix) > maxBodyInspection {
+				prefix = prefix[:maxBodyInspection]
+				bodyTruncated = true
+			}
+			if !bytes.Contains(prefix, []byte(checks.BodyContains)) {
+				if bodyTruncated {
+					return finish(StatusCheckFailed, fmt.Sprintf(
+						"expected body text was not found within the first %d bytes; response body was truncated for inspection",
+						maxBodyInspection))
+				}
+				return finish(StatusCheckFailed,
+					"response body did not contain the configured expected text")
+			}
+		}
+
+		if len(checks.JSON) > 0 {
 			if truncated {
 				return finish(StatusCheckFailed, fmt.Sprintf(
-					"expected body text was not found within the first %d bytes; response body was truncated for inspection",
-					maxBodyInspection))
+					"response body exceeded the %d-byte JSON inspection limit",
+					MaxJSONBodyBytes))
 			}
-			return finish(StatusCheckFailed,
-				"response body did not contain the configured expected text")
+			if ok, diagnostic := evaluateJSON(data, checks.JSON); !ok {
+				return finish(StatusCheckFailed, diagnostic)
+			}
 		}
 	}
 
 	return finish(StatusUp, "")
 }
 
-func classifyError(url string, err error, latency time.Duration, attempt int) *Result {
+func classifyError(url string, err error, latency time.Duration, attempt int, secrets []string) *Result {
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		if netErr.Timeout() {
@@ -299,7 +375,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     "connection error: " + transportErrorText(url, err),
+			Error:     "connection error: " + transportErrorText(url, err, secrets),
 		}
 	}
 
@@ -310,7 +386,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 			LatencyMS: millis(latency),
 			Attempts:  attempt,
 			CheckedAt: time.Now(),
-			Error:     transportErrorText(url, err),
+			Error:     transportErrorText(url, err, secrets),
 		}
 	}
 
@@ -320,7 +396,7 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 		LatencyMS: millis(latency),
 		Attempts:  attempt,
 		CheckedAt: time.Now(),
-		Error:     transportErrorText(url, err),
+		Error:     transportErrorText(url, err, secrets),
 	}
 }
 
@@ -328,7 +404,8 @@ func classifyError(url string, err error, latency time.Duration, attempt int) *R
 // net/http wraps request failures in a *url.Error whose message includes the
 // full URL, including any query string. Persisted diagnostics keep the
 // underlying cause (category and hostname) but not the URL or its query values.
-func transportErrorText(target string, err error) string {
+// Configured secrets are also redacted as a defence in depth.
+func transportErrorText(target string, err error, secrets []string) string {
 	if err == nil {
 		return ""
 	}
@@ -348,7 +425,65 @@ func transportErrorText(target string, err error) string {
 	if parsed, parseErr := url.Parse(target); parseErr == nil && parsed.RawQuery != "" {
 		text = strings.ReplaceAll(text, "?"+parsed.RawQuery, "?redacted")
 	}
-	return text
+	return redactSecrets(text, secrets)
+}
+
+// requestCarriesSensitiveData reports whether a redirect must not forward the
+// original request to another host. Any authentication header, custom header,
+// cookie, or non-empty body is treated as sensitive because custom headers and
+// bodies can carry application secrets.
+//
+// Headers that are automatically managed by net/http (Host, Content-Length,
+// Transfer-Encoding, hop-by-hop headers, Authorization, Proxy-Authorization,
+// Content-Type) are not considered sensitive because they cannot carry
+// user-configured secrets. The default User-Agent set by the probe is also
+// not considered sensitive; only a user-overridden User-Agent is.
+func requestCarriesSensitiveData(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.Header.Get("Authorization") != "" ||
+		req.Header.Get("Proxy-Authorization") != "" ||
+		req.Header.Get("Cookie") != "" {
+		return true
+	}
+	// Headers that are not user-configurable (reserved by net/http or the
+	// request spec) are not considered sensitive. Everything else is.
+	reserved := map[string]bool{
+		"host":                true,
+		"content-length":      true,
+		"transfer-encoding":   true,
+		"connection":          true,
+		"trailer":             true,
+		"upgrade":             true,
+		"expect":              true,
+		"authorization":       true,
+		"proxy-authorization": true,
+		"content-type":        true,
+	}
+	for name := range req.Header {
+		lower := strings.ToLower(name)
+		if !reserved[lower] {
+			if lower == "user-agent" && req.Header.Get(name) == defaultUserAgent {
+				continue // default UA is not sensitive
+			}
+			return true
+		}
+	}
+	return req.ContentLength > 0
+}
+
+// readPrefix reads at most limit bytes, plus one extra byte to detect whether
+// more data existed. It never buffers more than limit+1 bytes.
+func readPrefix(body io.Reader, limit int) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > limit {
+		return data[:limit], true, nil
+	}
+	return data, false, nil
 }
 
 // millis converts a duration to milliseconds as a float64, preserving
@@ -384,13 +519,9 @@ func shouldRetry(result *Result) bool {
 // whether the expected literal text was found and whether more data existed
 // beyond the inspected prefix.
 func bodyContains(body io.Reader, expected string) (found, truncated bool, err error) {
-	data, err := io.ReadAll(io.LimitReader(body, maxBodyInspection+1))
+	data, truncated, err := readPrefix(body, maxBodyInspection)
 	if err != nil {
 		return false, false, err
-	}
-	if len(data) > maxBodyInspection {
-		truncated = true
-		data = data[:maxBodyInspection]
 	}
 	return bytes.Contains(data, []byte(expected)), truncated, nil
 }

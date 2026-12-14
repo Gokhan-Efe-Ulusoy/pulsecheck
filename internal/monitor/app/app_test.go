@@ -342,6 +342,61 @@ func TestRunAssertionDiagnosticsDoNotLeakSecrets(t *testing.T) {
 	}
 }
 
+func TestRunRequestSecretsAreRedacted(t *testing.T) {
+	tests := []struct {
+		name    string
+		secret  string
+		request probe.RequestSpec
+	}{
+		{
+			name:    "bearer token",
+			secret:  "token-sentinel-9f21",
+			request: probe.RequestSpec{Auth: probe.Auth{Kind: probe.AuthBearer, Token: "token-sentinel-9f21"}},
+		},
+		{
+			name:   "custom header value",
+			secret: "header-sentinel-9f21",
+			request: probe.RequestSpec{
+				Headers: []probe.RequestHeader{{Name: "X-Api-Key", Value: "header-sentinel-9f21"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The redirect target embeds the secret in the hostname so the
+			// refusal diagnostic would contain it without redaction.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "http://"+tt.secret+".invalid/", http.StatusFound)
+			}))
+			defer server.Close()
+
+			cfg := newTestConfig(t, server.URL, 40*time.Millisecond, 1, 1)
+			cfg.Monitors[0].Request = tt.request
+
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			runAppWithOptions(t, cfg, 250*time.Millisecond, Options{Logger: logger})
+
+			db := openDB(t, cfg.StateFile)
+			if got := count(t, db,
+				`SELECT COUNT(*) FROM check_results WHERE instr(error_message, ?) > 0`, tt.secret); got != 0 {
+				t.Errorf("check_results contain the request secret in %d rows", got)
+			}
+			if got := count(t, db,
+				`SELECT COUNT(*) FROM incidents WHERE instr(cause, ?) > 0`, tt.secret); got != 0 {
+				t.Errorf("incident records contain the request secret in %d rows", got)
+			}
+			if strings.Contains(logs.String(), tt.secret) {
+				t.Errorf("logs leaked the request secret: %s", logs.String())
+			}
+			if !strings.Contains(logs.String(), "[REDACTED]") {
+				t.Errorf("logs do not contain a redaction marker: %s", logs.String())
+			}
+		})
+	}
+}
+
 func TestApplyOutcomeIgnoresCanceledResult(t *testing.T) {
 	cfg := newTestConfig(t, "https://example.com/", time.Hour, 2, 2)
 	ctx := context.Background()

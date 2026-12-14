@@ -51,18 +51,29 @@ PulseCheck is a concurrent HTTP endpoint monitoring tool designed with clean sep
 
 ### `internal/probe`
 - HTTP client configuration and connection reuse
+- Shared request specification: method, custom headers, literal body, content
+  type, and Basic/Bearer authentication
 - Request execution with context
 - Latency measurement (fractional milliseconds)
 - Status classification (`UP`, `HTTP_ERROR`, `UNREACHABLE`, `CHECK_FAILED`)
 - Application-level assertions: exact status codes and classes, response headers,
-  and case-sensitive body text
+  case-sensitive body text, and deterministic JSON assertions
+- Secret redaction for diagnostics
 - Retry logic with **linear** backoff
 
 The assertion model lives in `probe` so the package remains a leaf:
-`Checks` holds `ExpectedStatus []StatusExpectation`, `BodyContains string`, and
-`Headers []HeaderExpectation`. `Check` keeps its original signature and delegates
-with zero assertions; `CheckWith` accepts a `Checks` value. Evaluation order is
-transport → status → headers → body, and the first failure is returned.
+`Checks` holds `ExpectedStatus []StatusExpectation`, `BodyContains string`,
+`Headers []HeaderExpectation`, and `JSON []JSONAssertion`.
+`RequestSpec` holds the method, headers, body, content type, and `Auth`.
+`Check` keeps its original signature and delegates with zero assertions and a
+zero request (GET); `CheckWith` accepts `Checks`; `CheckRequest` accepts both a
+`RequestSpec` and `Checks`. Evaluation order is transport → status → headers →
+body text → JSON, and the first failure is returned.
+
+`Auth` and `RequestHeader` implement `String`/`GoString` so accidental
+formatting redacts credential and header values. `RequestSpec.Validate` and
+`Checks` validation are also invoked from configuration loading, so a
+programmatic caller cannot bypass the rules.
 
 ### `internal/runner`
 - Bounded worker pool
@@ -90,21 +101,80 @@ access is involved.
 
 ### `internal/monitor/*`
 - `config`: strict YAML decoding, defaults, and aggregated validation, including
-  the optional `checks` assertions (integer codes and status classes, quoted or
-  unquoted)
+  the optional request specification, authentication, `checks` assertions
+  (integer codes and status classes, quoted or unquoted), and JSON assertions
 - `store`: SQLite persistence, embedded migrations, configuration sync,
   outcome transactions, and retention pruning
 - `state`: pure UP/DOWN/UNKNOWN state machine that returns the next snapshot
   and any incident event
-- `exec`: shared job and result types, including the effective `probe.Checks`
-  and the persisted status values
+- `exec`: shared job and result types, including the effective `probe.RequestSpec`,
+  `probe.Checks`, and the persisted status values
 - `check`: probe adapter that caches one HTTP client per timeout, carries the
-  job's checks into `probe.CheckWith`, and separates run cancellation from real
-  probe failures
+  job's request specification and checks into `probe.CheckRequest`, and
+  separates run cancellation from real probe failures
 - `executor`: bounded worker pool with per-monitor overlap rejection
 - `scheduler`: one priority-queue loop that schedules every monitor
 - `app`: opens the database, syncs configuration, starts pruning, and wires
   the scheduler, executor, probe adapter, and state machine together
+
+## Request Specification and Secrets
+
+Continuous monitoring uses one shared request specification rather than a
+second probe stack:
+
+```text
+YAML monitor ──▶ config.Monitor{Request, Checks}
+              ──▶ scheduler.exec.Job{Request, Checks}
+              ──▶ check.Checker
+              ──▶ probe.CheckRequest(ctx, url, retries, RequestSpec, Checks)
+```
+
+The zero `probe.RequestSpec` is a GET with no custom headers, body, or
+authentication. Batch mode (`pulsecheck -input`) continues to use
+`probe.Check`, which delegates to `CheckWith` and a zero request, so its
+behavior is unchanged.
+
+**Methods.** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD` are supported.
+Configuration accepts method names case-insensitively and normalises them to
+canonical upper case; there is no silent conversion between methods. A body is
+rejected for `GET` and `HEAD`, and response-body assertions are rejected for
+`HEAD` because HTTP forbids a response body there.
+
+**Headers and body.** Configuration applies the default `User-Agent` first, then
+custom headers, then the explicit `Content-Type`. `Host`, `Content-Length`,
+`Transfer-Encoding`, hop-by-hop headers, `Authorization`, and `Content-Type` are
+reserved and rejected as custom headers; `Authorization` and `Content-Type` have
+dedicated fields. Header names are validated and duplicate names that differ
+only by case are rejected. Values are validated for control characters and
+surrounding whitespace instead of being silently trimmed. Request bodies are
+literal byte strings capped at 64 KiB; empty bodies are explicit. JSON is never
+marshalled or re-encoded, and the content type is never inferred beyond the
+documented text default. A fresh `bytes.Reader` is created for every attempt, so
+retries replay exactly the configured bytes. Retries still follow the existing
+transient-failure policy; non-idempotent methods should use `retries: 0`.
+
+**Authentication and redaction.** Basic and Bearer authentication are mutually
+exclusive and validated at load time. URL userinfo remains rejected, so
+credentials cannot be placed in the URL. `auth.password`, `auth.token`,
+`auth.username`, and custom header values may use `env:NAME`; resolution happens
+once during configuration loading, and an unset variable is reported by name
+without a value. Secrets live only in memory and are never written to SQLite,
+which stores only the URL, status, timing, and a redacted diagnostic. Probe
+errors are passed through a longest-first secret-redaction step, and `Auth` and
+`RequestHeader` format themselves with `[REDACTED]`. Incident causes and
+application logs use the already-redacted probe error. The current environment
+mechanism is intentionally narrow; a future secret provider can resolve the
+same fields at load time without changing `exec.Job` or `probe.RequestSpec`.
+
+**Redirects.** The client follows at most 10 redirects. If the original request
+carries authentication, a custom header (including a custom `User-Agent`), a
+cookie, or a non-empty body, a cross-host (including port) redirect or an
+HTTPS-to-HTTP downgrade is refused with `UNREACHABLE` rather than forwarding the
+secret. A cross-host redirect that is allowed (no sensitive data) has its
+automatically generated `Referer` header removed, so the original URL, path, and
+query parameters are never disclosed to the new host. Same-origin redirects keep
+the standard `net/http` semantics, including the 301/302/303 method change and
+the 307/308 replayed method and body.
 
 ## Data Flow
 
@@ -178,6 +248,8 @@ pulsecheck.yaml ──▶ monitor/config ──▶ validated monitors
 - A single scheduler loop owns a `container/heap` of due times. There is no
   goroutine or ticker per monitor, so scheduling cost scales with the number of
   due checks rather than the number of configured monitors.
+- Every job carries the monitor's validated `probe.RequestSpec` and
+  `probe.Checks`; neither is looked up or reconstructed in the executor.
 - Every monitor runs immediately at startup. The next due time is
   `CompletedAt + interval` (fixed delay), so a slow endpoint cannot overlap
   with itself.
@@ -310,6 +382,62 @@ Attempt 1 ──▶ Failure ──▶ Wait 200ms ──▶ Attempt 2 ──▶ F
 - **Linear** backoff: `attempt * 200ms`.
 - Maximum retries configured via `-retries` (in addition to the first attempt).
 - The context is checked before each attempt and during the backoff wait.
+- In continuous monitoring, the same retry policy applies to the configured
+  method. A fresh request body reader is created for each attempt, so every
+  retry sends identical bytes. Because `POST` and `PATCH` are not necessarily
+  idempotent, operators should disable retries when repetition is unsafe.
+- Assertion failures (`CHECK_FAILED`) are never retried.
+
+## JSON Assertions and JSONPath Decision
+
+### Model
+
+`probe.Checks.JSON` is a list of `probe.JSONAssertion` values. Each assertion
+compiles its path once when built through `NewJSONAssertion` and stores the
+unexported step list alongside the public configuration. A directly constructed
+assertion is compiled lazily during evaluation. The supported operations are:
+
+| Operation | Field | Semantics |
+|-----------|-------|-----------|
+| `exists` | `exists: true/false` | Presence; explicit `null` counts as present |
+| `equals` | `equals: <scalar>` | Scalar equality with matching JSON type |
+| `not_equals` | `not_equals: <scalar>` | Scalar inequality; path must be present |
+| `type` | `type: <type>` | Type assertion for scalars, objects, arrays, or null |
+
+The path grammar is deliberately small: dot-separated object keys and
+zero-based array indexes, with a root-level index allowed. The parser rejects
+empty segments, trailing dots, malformed brackets, leading-zero indexes, more
+than 32 segments, paths longer than 512 characters, and indexes above
+1,000,000. Evaluation is a single walk over the decoded value and cannot
+execute code, allocate per-step temporaries, or fan out over wildcards.
+
+`encoding/json` with `UseNumber` parses at most 1 MiB of the response. Numbers
+compare with `math/big.Rat`, so `2`, `2.0`, and `2e0` are equal and compare
+exactly rather than through binary floating point. No type coercion is
+performed. Empty bodies, malformed JSON, and trailing data fail the assertion;
+raw response values and configured expected values never appear in diagnostics.
+Failures remain `CHECK_FAILED` and are not retried.
+
+### JSONPath dependency decision
+
+No JSONPath module is added. The evaluated alternatives were:
+
+| Candidate | Findings | Decision |
+|-----------|----------|----------|
+| `github.com/PaesslerAG/jsonpath` | General parser/evaluator; supports filters and scripts; small maintenance surface; full dialect brings unbounded filter evaluation and cardinality | Reject |
+| `github.com/oliveagle/jsonpath` | Older JSONPath implementation; limited recent maintenance; non-deterministic multi-match behavior is not needed for health checks | Reject |
+| `k8s.io/client-go/util/jsonpath` | Pulls a large Kubernetes dependency tree and a templating-oriented dialect; far more surface than a single-value assertion needs | Reject |
+| `github.com/ohler55/ojg` | Fast parser with a JSONPath implementation; adds a sizeable dependency for a feature that needs only key/index traversal | Reject |
+| Standard library traversal (implemented) | No new module, exact control over determinism and limits, trivial audit surface, already tested for malformed expressions | Adopt |
+
+The requirement was a single deterministic value at a known path. Filters,
+wildcards, recursive descent, and computed expressions introduce multiple-match
+semantics (which match wins?), dialect differences, and evaluation-cost bounds
+that are disproportionate to health checks. The maintained alternative is the
+small parser in `internal/probe/json.go`, whose grammar is documented and
+covered by unit tests. If multi-match queries become a real requirement, the
+extension point is a new, explicitly bounded assertion operation rather than
+silently widening this grammar.
 
 ## Statistics Methodology
 
@@ -337,14 +465,26 @@ The same convention is used for P50, P75, P90, and P95.
   missing), the 64 KiB inspection limit and truncation diagnostic, body closure
   on every path, cancellation during body inspection, and no retry on
   `CHECK_FAILED`
+- Request specification: every supported method, GET default, custom-header
+  precedence and validation, literal body replay across retries, Basic and
+  Bearer authentication, `env:` resolution, same-origin redirects, refusal of
+  cross-host and HTTPS-to-HTTP redirects with credentials, and secret
+  redaction in errors and formatted values
+- JSON assertions: path parsing, existence versus explicit `null`, nested
+  objects and arrays, string/number/boolean/null equality, numeric equivalence,
+  type mismatches, malformed/trailing/empty bodies, the 1 MiB read limit, the
+  64-assertion limit, and absence of response/expected values in diagnostics
 - Config validation: strict YAML errors, empty lists/strings, duplicates,
-  status classes, header names/values, and backward-compatible legacy files
+  status classes, header names/values, request method/body/content-type
+  combinations, authentication validation, JSON assertion shapes, and
+  backward-compatible legacy files
 - Store: `CHECK_FAILED` persistence, migration from the prior schema with rows,
   indexes, foreign keys, and the AUTOINCREMENT high-water mark preserved,
   empty-database and repeated migration, rollback after a failed migration, and
   checks-only configuration changes preserving monitor state
-- Security: a sentinel configured as `body_contains` never appears in probe
-  diagnostics, persisted check results, incident causes, or application logs
+- Security: a sentinel configured as `body_contains`, a request header, or an
+  authentication secret never appears in probe diagnostics, persisted check
+  results, incident causes, or application logs
 - Concurrency verification with atomic counters
 - Start idempotency, shutdown-before-start, draining, duplicate/concurrent shutdown, cancellation-with-results, submit-after-shutdown, submit-before-start, cancel-then-shutdown collector termination, zero-worker clamping, and goroutine lifecycle
 - `cmd/pulsecheck` signal watcher: first signal cancels, second force-exits with 130, and `done` stops the watcher without exiting
@@ -362,14 +502,26 @@ The same convention is used for P50, P75, P90, and P95.
 - No user input is executed as code.
 - URL validation restricts targets to `http` and `https` schemes, requires a host, and rejects userinfo. This is a scheme/format restriction, **not** a complete SSRF defence (internal addresses are not blocked).
 - Query strings are supported for monitoring, but transport diagnostics never persist the target URL or its query values; the error category and hostname are retained.
-- Redirects are limited to 10 to prevent infinite loops.
+- Redirects are limited to 10 to prevent infinite loops. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while authentication, custom headers (including a custom `User-Agent`), cookies, or a request body are present, so credentials are never forwarded to an unrelated host. An allowed cross-host redirect drops the `Referer` header so the original URL and query string are not disclosed.
+- Request bodies are limited to 64 KiB and custom request headers to 64 per monitor. Header values are rejected if they contain control characters or surrounding whitespace; reserved names (`Host`, `Content-Length`, `Transfer-Encoding`, hop-by-hop headers such as `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Proxy-Authenticate`, `Authorization`, `Content-Type`) cannot be supplied as raw custom headers.
+- JSON assertions are capped at 64 at both the configuration layer and the probe boundary, so a programmatic caller cannot bypass the limit; an oversized assertion set fails deterministically before any network request.
+- Basic and Bearer authentication are mutually exclusive. URL userinfo is rejected. Credentials may be literal YAML values or resolved from the environment with `env:NAME`; resolution errors name the variable, never its value.
+- Secrets are held only in memory. They are not written to SQLite and are redacted from probe errors, incident causes, application logs, and `-validate` output. `Auth` and `RequestHeader` provide redacting `String`/`GoString` methods.
 - Response bodies are read through a bounded `io.LimitReader`: 1 KiB when no
-  body assertion is configured, and 64 KiB when `body_contains` is set.
-- Raw response bodies, response header values, and configured assertion values
-  are never persisted or copied into diagnostics, so assertions cannot leak
-  response payloads or secrets.
+  body assertion is configured, 64 KiB when `body_contains` is set, and 1 MiB
+  when JSON assertions are configured.
+- Raw response bodies, response header values, configured assertion values, and
+  configured expected JSON values are never persisted or copied into
+  diagnostics.
 - Assertion diagnostics identify the failing assertion without echoing the
-  configured `body_contains` literal or expected header value.
+  configured `body_contains` literal, expected header value, response value, or
+  configured JSON expected value. JSON diagnostics report the path, operation,
+  and type names only.
+- JSON parsing is capped at 1 MiB, assertions at 64, and path evaluation at 32
+  segments. Parsing and evaluation therefore have explicit memory and CPU
+  bounds; the decoded tree is discarded after the check. Exact numeric
+  comparison additionally rejects number tokens longer than 128 bytes or with
+  an exponent beyond ±10,000 before expanding through `big.Rat`.
 
 ### Response-body limits
 
@@ -377,6 +529,10 @@ Only the status code and headers are required without a body assertion, so at
 most 1 KiB of each response body is drained and the payload is discarded. When
 `body_contains` is configured, at most 64 KiB (65,536 bytes) is inspected; one
 extra byte is read to detect truncation, and only the first 64 KiB is searched.
+When JSON assertions are configured, at most 1 MiB is buffered for parsing; a
+larger response fails with an explicit limit diagnostic instead of being
+partially parsed. When body text and JSON assertions are combined, one read
+covers both and the JSON limit governs the buffered data.
 
 - **Connection reuse.** `net/http` recycles a connection only after the body has
   been read to EOF and closed. Responses within the limit are fully consumed and
@@ -389,11 +545,10 @@ extra byte is read to detect truncation, and only the first 64 KiB is searched.
   handshake on their next probe.
 - **Truncation.** If the expected text is absent and more data existed beyond
   the inspected prefix, the diagnostic explicitly states that the body was
-  truncated and names the 65,536-byte limit.
+  truncated and names the 65,536-byte limit. A JSON response over 1 MiB fails
+  with the JSON inspection limit instead of being partially parsed.
 - **Trade-off.** The limit avoids downloading large payloads and keeps probe cost
   bounded, at the cost of connection reuse for large-body endpoints.
-
-- No request authentication is supported: URL userinfo is rejected, and no custom request headers or tokens are sent.
 
 ## Performance Characteristics
 
@@ -402,7 +557,10 @@ extra byte is read to detect truncation, and only the first 64 KiB is searched.
 | Max concurrent connections | `-workers` (default 10) |
 | Idle connection pool | 100 connections |
 | Connection keep-alive | 90 seconds |
-| Response body read | ≤ 1 KiB normally; ≤ 64 KiB with `body_contains` |
+| Response body read | ≤ 1 KiB normally; ≤ 64 KiB with `body_contains`; ≤ 1 MiB with JSON assertions |
+| Request body | ≤ 64 KiB per monitor |
+| Custom request headers | ≤ 64 per monitor |
+| JSON assertions | ≤ 64 per monitor; ≤ 32 path segments |
 
 ## Extensibility Points
 
@@ -470,10 +628,21 @@ Artifact naming is `pulsecheck_<version>_<os>_<arch>` (`.zip` on Windows,
 - State machine and incident history
 - YAML configuration and `pulsecheck monitor`
 
+### Delivered — Advanced HTTP monitoring
+- Configurable methods, custom request headers, literal bodies, and content types
+- Basic/Bearer authentication with environment references and redaction
+- Deterministic JSON assertions with a bounded path subset
+- Redirect credential controls and request/response size limits
+
 ### Next — Notifications and trends
 - Webhook/Telegram/Discord delivery
 - Per-endpoint latency trend queries
 - HTML dashboard
+
+### Next — Secret providers
+- Resolve `env:`-style references from an external provider at load time
+- Keep `probe.RequestSpec` and monitors unchanged
+- Never persist or log resolved values
 
 ### v0.3 — Distributed
 - Coordinator/worker separation

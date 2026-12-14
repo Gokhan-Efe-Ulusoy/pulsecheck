@@ -910,7 +910,7 @@ func TestTransportErrorText(t *testing.T) {
 	t.Run("url.Error uses underlying cause", func(t *testing.T) {
 		cause := errors.New("stopped after 10 redirects")
 		err := &url.Error{Op: "Get", URL: "https://example.com/health?token=SECRET", Err: cause}
-		if got := transportErrorText("https://example.com/health?token=SECRET", err); got != cause.Error() {
+		if got := transportErrorText("https://example.com/health?token=SECRET", err, nil); got != cause.Error() {
 			t.Errorf("transportErrorText() = %q, want %q", got, cause.Error())
 		}
 	})
@@ -918,7 +918,7 @@ func TestTransportErrorText(t *testing.T) {
 	t.Run("plain error redacts the configured query", func(t *testing.T) {
 		target := "https://example.com/health?token=SECRET"
 		err := fmt.Errorf(`parse %q: bad request`, target)
-		got := transportErrorText(target, err)
+		got := transportErrorText(target, err, nil)
 		if strings.Contains(got, "SECRET") {
 			t.Errorf("transportErrorText() = %q leaks the query value", got)
 		}
@@ -928,7 +928,7 @@ func TestTransportErrorText(t *testing.T) {
 	})
 
 	t.Run("nil error", func(t *testing.T) {
-		if got := transportErrorText("https://example.com/", nil); got != "" {
+		if got := transportErrorText("https://example.com/", nil, nil); got != "" {
 			t.Errorf("transportErrorText() = %q, want empty", got)
 		}
 	})

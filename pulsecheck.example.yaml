@@ -42,21 +42,67 @@ monitors:
     enabled: true
 
     # Optional application-level assertions. Each check evaluates transport,
-    # then status, then headers, then body, and reports the first failure.
+    # then status, then headers, then body text, then JSON, and reports the
+    # first failure.
     #   - expected_status: non-empty list of exact codes (100-599) and status
     #     classes (1xx-5xx), quoted or unquoted. Omit it to keep the default
     #     200-399 success.
     #   - body_contains: literal, case-sensitive text searched in the first
     #     64 KiB (65536 bytes) of the response body.
-    #   - headers: header names (case-insensitive) mapped to exact values;
-    #     when a header has multiple values, any one match succeeds.
-    # A failed status assertion is HTTP_ERROR; a failed header/body assertion
-    # is CHECK_FAILED, which is never retried and counts as a failure.
+    #   - headers: response header names (case-insensitive) mapped to exact
+    #     values; when a header has multiple values, any one match succeeds.
+    #   - json: deterministic assertions on paths such as "data.items[0].id".
+    # A failed status assertion is HTTP_ERROR; a failed header, body, or JSON
+    # assertion is CHECK_FAILED, which is never retried and counts as a failure.
     checks:
       expected_status: [200, 2xx, "3xx"]
       body_contains: "\"status\":\"healthy\""
       headers:
         Content-Type: "application/json"
+      json:
+        - path: status
+          equals: healthy
+        - path: version
+          exists: true
+
+  # POST monitor with custom headers, authentication, and JSON assertions.
+  #
+  # The request body is sent literally. With content_type omitted it defaults
+  # to "text/plain; charset=utf-8"; JSON is never inferred or re-encoded.
+  # Request bodies are limited to 64 KiB and are replayed identically on every
+  # configured retry. Because POST is not idempotent, retries are disabled
+  # here; enable them only when repeating the request is safe.
+  #
+  # Credentials: put "env:VARIABLE_NAME" in auth or request_headers values to
+  # resolve a secret from the environment. Literal values are also accepted,
+  # but they are stored in this file. Secrets never appear in logs, incident
+  # causes, persisted diagnostics, or -validate output. Cross-host redirects
+  # are refused while authentication or custom headers are configured.
+  - id: order-api
+    name: Order API
+    url: https://api.example.com/orders
+    interval: 1m
+    timeout: 10s
+    retries: 0
+    method: POST
+    request_headers:
+      X-Client: pulsecheck
+      X-Api-Key: env:PULSECHECK_API_KEY
+    content_type: application/json
+    body: |
+      {"probe":true,"source":"pulsecheck"}
+    auth:
+      type: bearer
+      token: env:PULSECHECK_API_TOKEN
+    checks:
+      expected_status: [201]
+      json:
+        - path: status
+          equals: accepted
+        - path: data.id
+          exists: true
+        - path: data.retryable
+          type: boolean
 
   - id: website
     name: Public Website

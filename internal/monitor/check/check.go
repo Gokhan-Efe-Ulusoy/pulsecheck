@@ -43,7 +43,7 @@ func (c *Checker) Check(ctx context.Context, job exec.Job) exec.Result {
 	p := c.probeFor(job.Timeout)
 
 	started := c.clock.Now()
-	raw := p.CheckWith(ctx, job.URL, job.Retries, job.Checks)
+	raw := p.CheckRequest(ctx, job.URL, job.Retries, job.Request, job.Checks)
 	completed := c.clock.Now()
 
 	result := exec.Result{

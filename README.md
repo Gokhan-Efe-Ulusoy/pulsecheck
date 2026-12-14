@@ -8,7 +8,8 @@ PulseCheck is a local-first developer tool: you give it a list of URLs, it probe
 
 - **Concurrent checking** — probe multiple URLs simultaneously with a bounded worker pool
 - **Continuous monitoring** — YAML-defined intervals, SQLite history, and automatic incident tracking
-- **Application-aware checks** — exact status codes and status classes, response-body text, and exact response-header assertions
+- **Advanced HTTP requests** — GET/POST/PUT/PATCH/DELETE/HEAD, custom headers, literal bodies, and Basic/Bearer authentication with secret redaction
+- **Application-aware checks** — exact status codes and status classes, response-body text, response headers, and deterministic JSON assertions
 - **Latency statistics** — average, minimum, maximum, and P50 / P75 / P90 / P95 percentiles
 - **Smart retry logic** — automatic retry on transient failures (timeouts, connection errors, HTTP 5xx)
 - **Multiple output formats** — terminal table, JSON, and CSV
@@ -200,10 +201,97 @@ monitors:
 | `monitors[].timeout` | *(required)* | Per-attempt HTTP timeout |
 | `monitors[].retries` | `1` | Additional attempts after the first failure |
 | `monitors[].enabled` | `true` | Set to `false` to pause a monitor without deleting its history |
+| `monitors[].method` | `GET` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`; accepted case-insensitively |
+| `monitors[].request_headers` | *(none)* | Mapping of custom request header names to values; values may use `env:NAME` |
+| `monitors[].body` | *(none)* | Literal request body string, at most 64 KiB; only valid with `POST`, `PUT`, `PATCH`, or `DELETE` |
+| `monitors[].content_type` | `text/plain; charset=utf-8` when a body is set | Explicit request `Content-Type`; requires a body |
+| `monitors[].auth` | *(none)* | Request authentication; exactly one of `basic` or `bearer` |
+| `monitors[].auth.type` | *(required inside `auth`)* | `basic` or `bearer` |
+| `monitors[].auth.username` | *(required for basic)* | Basic-auth username |
+| `monitors[].auth.password` | *(required for basic)* | Basic-auth password; supports `env:NAME` |
+| `monitors[].auth.token` | *(required for bearer)* | Bearer token; supports `env:NAME` |
 | `monitors[].checks` | *(none)* | Optional application-level assertions; see below |
 | `monitors[].checks.expected_status` | *(none)* | Non-empty list of exact codes (100–599) and status classes (`1xx`–`5xx`, quoted or unquoted); omitted keeps HTTP 200–399 |
 | `monitors[].checks.body_contains` | *(none)* | Literal, case-sensitive response-body text; the first 64 KiB is inspected |
-| `monitors[].checks.headers` | *(none)* | Header names to exact values; names are case-insensitive |
+| `monitors[].checks.headers` | *(none)* | Response header names to exact values; names are case-insensitive |
+| `monitors[].checks.json` | *(none)* | List of JSON assertions; see [JSON assertions](#json-assertions) |
+
+#### Request configuration
+
+Monitors send `GET` by default. `method` accepts `GET`, `POST`, `PUT`, `PATCH`,
+`DELETE`, and `HEAD`, case-insensitively. The value is normalised to upper case;
+an unsupported method is a configuration error and is never silently converted
+to another method. Existing configurations that omit `method` keep sending
+`GET`.
+
+```yaml
+monitors:
+  - id: order-api
+    url: https://api.example.com/orders
+    interval: 1m
+    timeout: 10s
+    method: POST
+    request_headers:
+      X-Client: pulsecheck
+      X-Api-Key: env:PULSECHECK_API_KEY
+    content_type: application/json
+    body: |
+      {"probe":true}
+    auth:
+      type: bearer
+      token: env:PULSECHECK_API_TOKEN
+```
+
+**Custom request headers.** `request_headers` is a mapping of header names to
+string values, with at most 64 headers. Names are matched case-insensitively and
+duplicates that differ only by case are rejected. Names must use the regular
+HTTP field-name characters; values must be non-empty, must not contain CR, LF,
+or other control characters, and must not have leading or trailing whitespace.
+`Host`, `Content-Length`, `Transfer-Encoding`, and hop-by-hop headers cannot be
+set directly. `Authorization` is reserved for `auth`, and `Content-Type` is
+reserved for `content_type`, so the two mechanisms cannot disagree. The default
+`User-Agent` is applied first and a custom header may override it; other custom
+headers are applied after the defaults. Every request header value is treated
+as sensitive and is redacted from diagnostics and formatted output.
+
+**Request bodies.** `body` is a literal string, recommended as a YAML block
+scalar (`|`). It is sent byte-for-byte: JSON is never marshalled, re-encoded, or
+pretty-printed, and no fields are inferred. The limit is 65,536 bytes
+(64 KiB); an explicit `body: ""` sends an empty body. Bodies are supported with
+`POST`, `PUT`, `PATCH`, and `DELETE`, and are rejected for `GET` and `HEAD`.
+`content_type` is sent only when a body is present and must be a valid media
+type; when omitted it defaults to `text/plain; charset=utf-8`. A body reader is
+created for every attempt, so retries replay the exact configured bytes.
+Retries still follow the existing transient-failure rules; because `POST` and
+`PATCH` are not necessarily idempotent, use `retries: 0` when repeating the
+request could create duplicate state.
+
+**Authentication.** `auth.type: basic` sends HTTP Basic authentication from
+`username` and `password`; `auth.type: bearer` sends
+`Authorization: Bearer <token>`. Exactly one mechanism may be configured, and
+fields from the other mechanism are rejected. Credentials must not be placed in
+the URL: URL userinfo is rejected by URL validation.
+
+Secret values may reference an environment variable with `env:NAME` in
+`auth.password`, `auth.token`, a header value, or `auth.username`. A reference to
+an unset or empty variable is a configuration error that names the variable but
+never prints a secret. Literal values are accepted, but they are stored in the
+YAML file; prefer environment references. Secrets are held only in memory, are
+never written to SQLite, and are redacted from probe errors, incident causes,
+application logs, and `-validate` output. Environment variables are a convenient
+local mechanism, not a complete secret-management solution; the configuration
+model is designed so a future secret provider can resolve the same fields
+without changing monitors.
+
+**Redirects.** At most 10 redirects are followed. When authentication, a custom
+header (including a custom `User-Agent`), a cookie, or a non-empty body is
+present, a redirect to a different host:port or an HTTPS-to-HTTP downgrade is
+refused and reported as `UNREACHABLE`; the secret is not forwarded. When a
+cross-host redirect is followed without sensitive data, the automatically
+generated `Referer` header is removed so the original URL, path, and query
+parameters are not disclosed to the new host. Same-origin redirects follow
+normal `net/http` rules: `301`, `302`, and `303` may change a non-`HEAD` request
+to `GET` and drop the body, while `307` and `308` replay the method and body.
 
 #### Configuration synchronization
 
@@ -219,6 +307,7 @@ invalidates operational state.
 | `timeout` changes | Preserve status, counters, timestamps, and history |
 | `retries` changes | Preserve status, counters, timestamps, and history |
 | `enabled` changes | Preserve state; `false` pauses checks without deleting history, and re-enabling resumes from the stored state |
+| `request` changes (`method`, headers, body, content type, auth) | Preserve status, counters, timestamps, and history; the new request applies on the next check |
 | `checks` changes | Preserve status, counters, timestamps, and history; the new assertions apply on the next check |
 | Monitor removed from the file | Disable it; rows and history are retained, never deleted |
 
@@ -270,13 +359,14 @@ Rules:
   rejected.
 
 **Evaluation order and failure statuses.** Each attempt evaluates transport,
-then status, then headers, then body, and returns the first failure:
+then status, then headers, then body text, then JSON, and returns the first
+failure:
 
 | Failure | Status | Retry |
 |---------|--------|-------|
 | DNS, connection, TLS, or timeout | `UNREACHABLE` | Yes, as before |
 | Status does not match `expected_status` | `HTTP_ERROR` | HTTP 5xx only, as before |
-| Header or body assertion fails | `CHECK_FAILED` | No |
+| Header, body, or JSON assertion fails | `CHECK_FAILED` | No |
 | Everything matches | `UP` | No |
 
 `CHECK_FAILED` is a first-class failure: `.OK()` is false, it increments failure
@@ -303,7 +393,73 @@ response header "Content-Type" did not match expected value
 response header "X-Request-Id" was missing
 response body did not contain the configured expected text
 expected body text was not found within the first 65536 bytes; response body was truncated for inspection
+json assertion for path "status" did not equal the expected value
+json assertion for path "data.id" was missing
+json assertion for path "count" had type string, expected number
 ```
+
+#### JSON assertions
+
+The optional `checks.json` list asserts on a parsed JSON response. Each entry
+has one `path` and exactly one operation:
+
+```yaml
+checks:
+  expected_status: [200]
+  json:
+    - path: status
+      equals: healthy
+    - path: data.items[0].id
+      exists: true
+    - path: data.count
+      not_equals: 0
+    - path: data.enabled
+      type: boolean
+```
+
+| Field | Meaning |
+|-------|---------|
+| `path` | Dot-separated object keys with optional zero-based array indexes, for example `data.items[0].id` |
+| `exists` | `true` requires the path to be present; `false` requires it to be absent |
+| `equals` | Scalar equality with a string, number, boolean, or `null` |
+| `not_equals` | Scalar inequality; the path must still be present |
+| `type` | JSON type: `string`, `number`, `boolean`, `object`, `array`, or `null` |
+
+Rules:
+
+- Exactly one of `exists`, `equals`, `not_equals`, or `type` is required.
+- An explicit `null` is present: `exists: true` succeeds, and `exists: false`
+  fails. A missing field is absent, which is distinct from `null`.
+- `equals` and `not_equals` require matching JSON types; there is no coercion,
+  so the string `"1"` does not equal the number `1`. Numbers compare
+  mathematically, so `2`, `2.0`, and `2e0` are equal. To keep exact comparison
+  bounded, number tokens longer than 128 bytes or with an exponent beyond
+  ±10,000 are treated as unequal.
+- `type` can assert on objects, arrays, and `null`, not only scalars.
+- Missing paths fail `equals`, `not_equals`, and `type`; they succeed only with
+  `exists: false`.
+- An empty body, malformed JSON, or trailing data after the JSON value fails the
+  assertion. Root-level arrays are supported, for example `[0].id`.
+- At most 64 assertions and 32 path segments are allowed; a path is limited to
+  512 characters. Wildcards, filters, recursive descent, and script expressions
+  are not supported.
+- At most 1 MiB of the response is buffered for JSON. Larger responses fail
+  `CHECK_FAILED` with an explicit limit diagnostic; the body is not partially
+  parsed.
+- Raw response values, configured expected values, and response bodies are
+  never persisted or included in diagnostics. Diagnostics name the path,
+  operation, and actual/expected JSON type only.
+- JSON assertions are not evaluated for `HEAD`, and configuration rejects
+  `body_contains` or `json` assertions on a `HEAD` monitor because HTTP forbids
+  a response body for `HEAD`.
+
+**Why no JSONPath dependency?** The supported path subset — object keys and
+array indexes — covers deterministic health checks such as "the first item's
+status is healthy" without filters, predicates, or computed expressions. Full
+JSONPath introduces competing dialects, wildcard cardinality, and evaluation
+cost that are difficult to bound. The dependency decision and the evaluated
+alternatives are recorded in
+[`docs/architecture.md`](docs/architecture.md#jsonpath-dependency-decision).
 
 **Backward compatibility.** Existing configuration files parse unchanged.
 Without `checks`, behavior is identical to earlier releases: 200–399 is `UP`,
@@ -509,7 +665,7 @@ The same convention is used for every percentile; nearest-rank and interpolation
 
 ## Retry Policy
 
-PulseCheck retries only idempotent GET requests, and only on transient failures:
+PulseCheck retries only on transient failures:
 
 | Condition | Retry |
 |-----------|-------|
@@ -521,6 +677,11 @@ PulseCheck retries only idempotent GET requests, and only on transient failures:
 | HTTP 400–499 (other) | No |
 | HTTP 200–399 | No |
 | Assertion failure (`CHECK_FAILED`) | No |
+
+Batch mode only sends `GET` requests. Continuous monitors apply the same retry
+rules to their configured method and replay the exact configured request body;
+because `POST` and `PATCH` are not necessarily idempotent, set `retries: 0`
+when a repeated request could create duplicate state.
 
 Backoff is linear: `attempt * 200ms` (200ms before the 2nd attempt, 400ms before the 3rd, and so on). The context is checked before each attempt and during the backoff wait, so cancellation stops retries promptly.
 
@@ -602,12 +763,21 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
 
 ## Limitations
 
-- **GET requests only** — only the HTTP GET method is supported
-- **No request authentication** — custom request headers, auth tokens, and URL userinfo are not supported; URLs containing credentials are rejected. Response headers can be asserted. Query strings are supported for monitoring and are not included in persisted diagnostics
+- **Batch mode is GET-only** — the one-shot `pulsecheck -input` command only
+  sends `GET`. Continuous monitors can use `GET`, `POST`, `PUT`, `PATCH`,
+  `DELETE`, or `HEAD`.
+- **No external secret provider yet** — credentials are configured in YAML or
+  resolved from environment variables with `env:NAME`. URL userinfo is rejected.
+  Secrets are never persisted, logged, or printed in diagnostics.
 - **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
 - **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
-- **Redirect limit** — at most 10 redirects are followed
-- **Bounded body read** — at most 1 KiB of each response body is drained when no body assertion is configured. With `body_contains`, at most 64 KiB is inspected (one extra byte detects truncation); matches beyond that prefix are not found and the diagnostic says so. Latency is sampled before the body read, so neither cap inflates a single measurement
+- **Redirect limit** — at most 10 redirects are followed. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while credentials, custom headers (including a custom `User-Agent`), cookies, or a request body are present. Allowed cross-host redirects drop the `Referer` header so the original URL and query string are not disclosed
+- **Bounded body read** — at most 1 KiB of each response body is drained when no body assertion is configured, 64 KiB is inspected for `body_contains`, and at most 1 MiB is buffered for JSON assertions. One extra byte detects truncation; matches beyond the text prefix are not found and the diagnostic says so. Latency is sampled before the body read, so the caps never inflate a single measurement
+- **Request limits** — request bodies are limited to 64 KiB and custom request
+  headers to 64 per monitor
+- **Restricted JSON path subset** — object keys and zero-based array indexes
+  only; wildcards, filters, recursive descent, and script expressions are not
+  supported
 
 See [Roadmap](#roadmap) for planned work.
 
@@ -649,9 +819,10 @@ Pre-release tags (e.g., `v1.0.0-rc.1`) create pre-release GitHub Releases.
 - [x] SQLite storage for historical measurements
 - [x] YAML configuration file
 - [x] Application-aware status, header, and body checks
+- [x] Custom HTTP methods, request headers, bodies, and Basic/Bearer authentication
+- [x] Deterministic JSON assertions with a bounded JSON path subset
 - [ ] Per-endpoint latency trend graphs
 - [ ] Webhook/Telegram/Discord notifications
-- [ ] Custom request HTTP headers support
 - [ ] TLS certificate expiration checking
 - [ ] HTML dashboard
 - [ ] WebSocket endpoint support
