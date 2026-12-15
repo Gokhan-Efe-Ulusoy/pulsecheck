@@ -1,0 +1,899 @@
+package notify
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/store"
+)
+
+var fixedNow = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+type claimArgs struct {
+	Now      time.Time
+	Limit    int
+	Lease    time.Duration
+	Channels []string
+}
+
+type completion struct {
+	EventID   int64
+	ChannelID string
+	Owner     string
+	Attempt   int
+	At        time.Time
+	Next      time.Time
+	Reason    string
+}
+
+type renewal struct {
+	EventID   int64
+	ChannelID string
+	Owner     string
+	Expiry    time.Time
+	Now       time.Time
+}
+
+type fakeStore struct {
+	mu sync.Mutex
+
+	claimFn func(claimArgs) ([]store.ClaimedDelivery, error)
+	renewFn func(renewal) (bool, error)
+	markFn  func(completion) (bool, error)
+	resched func(completion) (bool, error)
+	failFn  func(completion) (bool, error)
+
+	claims      []claimArgs
+	renewals    []renewal
+	delivered   []completion
+	rescheduled []completion
+	failed      []completion
+}
+
+func (f *fakeStore) ClaimDeliveries(
+	_ context.Context,
+	now time.Time,
+	limit int,
+	lease time.Duration,
+	channels []string,
+) ([]store.ClaimedDelivery, error) {
+	args := claimArgs{Now: now, Limit: limit, Lease: lease, Channels: append([]string(nil), channels...)}
+	f.mu.Lock()
+	f.claims = append(f.claims, args)
+	fn := f.claimFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(args)
+	}
+	return nil, nil
+}
+
+func (f *fakeStore) RenewLease(
+	_ context.Context,
+	eventID int64,
+	channelID, owner string,
+	newExpiry, now time.Time,
+) (bool, error) {
+	call := renewal{EventID: eventID, ChannelID: channelID, Owner: owner, Expiry: newExpiry, Now: now}
+	f.mu.Lock()
+	f.renewals = append(f.renewals, call)
+	fn := f.renewFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return true, nil
+}
+
+func (f *fakeStore) MarkDelivered(
+	_ context.Context,
+	eventID int64,
+	channelID, owner string,
+	at time.Time,
+) (bool, error) {
+	call := completion{EventID: eventID, ChannelID: channelID, Owner: owner, At: at}
+	f.mu.Lock()
+	f.delivered = append(f.delivered, call)
+	fn := f.markFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return true, nil
+}
+
+func (f *fakeStore) RescheduleDelivery(
+	_ context.Context,
+	eventID int64,
+	channelID, owner string,
+	attempt int,
+	next, now time.Time,
+	reason string,
+) (bool, error) {
+	call := completion{EventID: eventID, ChannelID: channelID, Owner: owner, Attempt: attempt, Next: next, At: now, Reason: reason}
+	f.mu.Lock()
+	f.rescheduled = append(f.rescheduled, call)
+	fn := f.resched
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return true, nil
+}
+
+func (f *fakeStore) FailDelivery(
+	_ context.Context,
+	eventID int64,
+	channelID, owner string,
+	attempt int,
+	now time.Time,
+	reason string,
+) (bool, error) {
+	call := completion{EventID: eventID, ChannelID: channelID, Owner: owner, Attempt: attempt, At: now, Reason: reason}
+	f.mu.Lock()
+	f.failed = append(f.failed, call)
+	fn := f.failFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return true, nil
+}
+
+func (f *fakeStore) snapshot() (claims []claimArgs, renewals []renewal, delivered, rescheduled, failed []completion) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]claimArgs(nil), f.claims...),
+		append([]renewal(nil), f.renewals...),
+		append([]completion(nil), f.delivered...),
+		append([]completion(nil), f.rescheduled...),
+		append([]completion(nil), f.failed...)
+}
+
+type fakeChannel struct {
+	id     string
+	sendFn func(context.Context, Event) error
+
+	mu    sync.Mutex
+	sends []Event
+}
+
+func (c *fakeChannel) ID() string { return c.id }
+
+func (c *fakeChannel) Send(ctx context.Context, event Event) error {
+	c.mu.Lock()
+	c.sends = append(c.sends, event)
+	c.mu.Unlock()
+	if c.sendFn != nil {
+		return c.sendFn(ctx, event)
+	}
+	return nil
+}
+
+func (c *fakeChannel) sent() []Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]Event(nil), c.sends...)
+}
+
+func newTestDispatcher(t *testing.T, st Store, opts Options, channels ...Channel) *Dispatcher {
+	t.Helper()
+	if opts.Now == nil {
+		opts.Now = func() time.Time { return fixedNow }
+	}
+	opts.EnabledChannels = channels
+	d, err := New(st, opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return d
+}
+
+func openedPayloadFor(incidentID int64) []byte {
+	return []byte(fmt.Sprintf(
+		`{"version":1,"event_id":"incident.opened:%d","event":"incident.opened","occurred_at":"%s","monitor":{"id":"api","name":"API Health"},"incident":{"id":%d},"status":{"previous":"UP","current":"DOWN"},"summary":"connection refused"}`,
+		incidentID, fixedNow.Format(time.RFC3339Nano), incidentID))
+}
+
+func testDelivery(channel string, incidentID int64, attempts int) store.ClaimedDelivery {
+	return store.ClaimedDelivery{
+		EventID:    7,
+		ChannelID:  channel,
+		Owner:      "lease-owner",
+		Attempts:   attempts,
+		EventType:  store.NotificationType(EventIncidentOpened),
+		MonitorID:  "api",
+		IncidentID: incidentID,
+		OccurredAt: fixedNow,
+		Payload:    openedPayloadFor(incidentID),
+	}
+}
+
+func TestNewValidatesOptionsAndChannels(t *testing.T) {
+	st := &fakeStore{}
+	ch := &fakeChannel{id: "ops"}
+
+	if _, err := New(nil, Options{}); err == nil {
+		t.Fatal("nil store accepted")
+	}
+	if _, err := New(st, Options{EnabledChannels: []Channel{nil}}); err == nil {
+		t.Fatal("nil channel accepted")
+	}
+	if _, err := New(st, Options{EnabledChannels: []Channel{&fakeChannel{id: ""}}}); err == nil {
+		t.Fatal("empty channel ID accepted")
+	}
+	if _, err := New(st, Options{EnabledChannels: []Channel{&fakeChannel{id: " ops"}}}); err == nil {
+		t.Fatal("whitespace-padded channel ID accepted")
+	}
+	if _, err := New(st, Options{EnabledChannels: []Channel{ch, ch}}); err == nil {
+		t.Fatal("duplicate channel ID accepted")
+	}
+
+	tests := []Options{
+		{BatchSize: -1},
+		{Concurrency: -1},
+		{PollInterval: -time.Second},
+		{RequestTimeout: -time.Second},
+		{MaxAttempts: -1},
+		{BaseRetryDelay: -time.Second},
+		{MaxRetryDelay: -time.Second},
+		{BaseRetryDelay: 2 * time.Hour, MaxRetryDelay: time.Hour},
+	}
+	for _, opts := range tests {
+		if _, err := New(st, opts); err == nil {
+			t.Errorf("invalid options accepted: %+v", opts)
+		}
+	}
+}
+
+func TestNewAppliesDefaultsAndLeaseFormula(t *testing.T) {
+	d := newTestDispatcher(t, &fakeStore{}, Options{}, &fakeChannel{id: "ops"})
+	if d.settings.batchSize != DefaultBatchSize ||
+		d.settings.concurrency != DefaultConcurrency ||
+		d.settings.pollInterval != DefaultPollInterval ||
+		d.settings.requestTimeout != DefaultRequestTimeout ||
+		d.settings.maxAttempts != DefaultMaxAttempts ||
+		d.settings.baseRetryDelay != DefaultBaseRetryDelay ||
+		d.settings.maxRetryDelay != DefaultMaxRetryDelay {
+		t.Fatalf("defaults = %+v", d.settings)
+	}
+	if want := DefaultRequestTimeout + leaseGrace; d.lease != want {
+		t.Fatalf("lease = %s, want %s", d.lease, want)
+	}
+	if want := renewInterval(DefaultRequestTimeout); d.renewEvery != want {
+		t.Fatalf("renew = %s, want %s", d.renewEvery, want)
+	}
+
+	if got := leaseDuration(10 * time.Second); got != 40*time.Second {
+		t.Errorf("lease duration = %s, want 40s", got)
+	}
+	if got := renewInterval(10 * time.Second); got != 5*time.Second {
+		t.Errorf("renew interval = %s, want 5s", got)
+	}
+	if got := renewInterval(500 * time.Millisecond); got != time.Second {
+		t.Errorf("short renew interval = %s, want 1s", got)
+	}
+	if got := renewInterval(3 * time.Second); got != 1500*time.Millisecond {
+		t.Errorf("renew interval = %s, want 1.5s", got)
+	}
+}
+
+func TestRunOnceDeliversSuccessfully(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops"}
+	d := newTestDispatcher(t, st, Options{RequestTimeout: 2 * time.Second}, ch)
+
+	n, err := d.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("processed = %d, want 1", n)
+	}
+
+	claims, _, delivered, rescheduled, failed := st.snapshot()
+	if len(claims) != 1 {
+		t.Fatalf("claims = %d, want 1", len(claims))
+	}
+	if claims[0].Limit != DefaultBatchSize {
+		t.Errorf("claim limit = %d", claims[0].Limit)
+	}
+	if claims[0].Lease != 32*time.Second {
+		t.Errorf("claim lease = %s, want 32s", claims[0].Lease)
+	}
+	if len(claims[0].Channels) != 1 || claims[0].Channels[0] != "ops" {
+		t.Errorf("claim channels = %v", claims[0].Channels)
+	}
+	if !claims[0].Now.Equal(fixedNow) {
+		t.Errorf("claim now = %s", claims[0].Now)
+	}
+
+	sends := ch.sent()
+	if len(sends) != 1 {
+		t.Fatalf("sends = %d, want 1", len(sends))
+	}
+	if sends[0].ID != "incident.opened:42" || sends[0].Monitor.ID != "api" {
+		t.Errorf("sent event = %+v", sends[0])
+	}
+	if len(delivered) != 1 || len(rescheduled) != 0 || len(failed) != 0 {
+		t.Fatalf("completions delivered=%d rescheduled=%d failed=%d", len(delivered), len(rescheduled), len(failed))
+	}
+	if delivered[0].Owner != "lease-owner" || !delivered[0].At.Equal(fixedNow) {
+		t.Errorf("delivery completion = %+v", delivered[0])
+	}
+}
+
+func TestRunOnceUsesEveryEnabledChannel(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(args claimArgs) ([]store.ClaimedDelivery, error) {
+		if len(args.Channels) != 2 || args.Channels[0] != "ops" || args.Channels[1] != "chat" {
+			return nil, fmt.Errorf("unexpected channels %v", args.Channels)
+		}
+		return nil, nil
+	}
+	d := newTestDispatcher(t, st, Options{}, &fakeChannel{id: "ops"}, &fakeChannel{id: "chat"})
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+}
+
+func TestRunOnceWithoutChannelsDoesNotClaim(t *testing.T) {
+	st := &fakeStore{}
+	d := newTestDispatcher(t, st, Options{})
+	n, err := d.RunOnce(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("RunOnce = %d, %v", n, err)
+	}
+	if claims, _, _, _, _ := st.snapshot(); len(claims) != 0 {
+		t.Fatalf("claimed without channels: %v", claims)
+	}
+}
+
+func TestRunOncePermanentFailureIsTerminal(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		return Permanent(errors.New("bad request"))
+	}}
+	d := newTestDispatcher(t, st, Options{}, ch)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(rescheduled) != 0 {
+		t.Fatalf("unexpected completions: delivered=%d rescheduled=%d", len(delivered), len(rescheduled))
+	}
+	if len(failed) != 1 {
+		t.Fatalf("failed = %d, want 1", len(failed))
+	}
+	if failed[0].Attempt != 1 || failed[0].Reason != "bad request" {
+		t.Errorf("failure = %+v", failed[0])
+	}
+}
+
+func TestRunOnceTransientFailureReschedules(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		return errors.New("connection refused")
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: time.Second,
+		MaxAttempts:    3,
+		BaseRetryDelay: 10 * time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(failed) != 0 {
+		t.Fatalf("delivered=%d failed=%d", len(delivered), len(failed))
+	}
+	if len(rescheduled) != 1 {
+		t.Fatalf("rescheduled = %d, want 1", len(rescheduled))
+	}
+	got := rescheduled[0]
+	if got.Attempt != 1 {
+		t.Errorf("attempt = %d, want 1", got.Attempt)
+	}
+	if want := fixedNow.Add(10 * time.Second); !got.Next.Equal(want) {
+		t.Errorf("next = %s, want %s", got.Next, want)
+	}
+}
+
+func TestRunOnceRetryAfterLengthensBackoff(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		return WithRetryAfter(errors.New("rate limited"), 2*time.Minute)
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: time.Second,
+		MaxAttempts:    3,
+		BaseRetryDelay: 10 * time.Second,
+		MaxRetryDelay:  5 * time.Minute,
+	}, ch)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, _, rescheduled, _ := st.snapshot()
+	if len(rescheduled) != 1 {
+		t.Fatalf("rescheduled = %d", len(rescheduled))
+	}
+	if want := fixedNow.Add(2 * time.Minute); !rescheduled[0].Next.Equal(want) {
+		t.Errorf("next = %s, want %s", rescheduled[0].Next, want)
+	}
+}
+
+func TestRunOnceTerminalAfterMaxAttempts(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 2)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		return errors.New("still down")
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: time.Second,
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(rescheduled) != 0 {
+		t.Fatalf("delivered=%d rescheduled=%d", len(delivered), len(rescheduled))
+	}
+	if len(failed) != 1 || failed[0].Attempt != 3 {
+		t.Fatalf("failed = %+v, want attempt 3", failed)
+	}
+}
+
+func TestRunOnceAppliesRequestTimeout(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(ctx context.Context, _ Event) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: 30 * time.Millisecond,
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+
+	start := time.Now()
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took %s", elapsed)
+	}
+	_, _, _, rescheduled, failed := st.snapshot()
+	if len(failed) != 0 || len(rescheduled) != 1 {
+		t.Fatalf("rescheduled=%d failed=%d", len(rescheduled), len(failed))
+	}
+	if !strings.Contains(rescheduled[0].Reason, "deadline exceeded") {
+		t.Errorf("reason = %q", rescheduled[0].Reason)
+	}
+}
+
+func TestRunOnceSenderCancellationIsRetryable(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		return context.Canceled
+	}}
+	d := newTestDispatcher(t, st, Options{
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, _, rescheduled, failed := st.snapshot()
+	if len(failed) != 0 || len(rescheduled) != 1 {
+		t.Fatalf("rescheduled=%d failed=%d, want retry", len(rescheduled), len(failed))
+	}
+}
+
+func TestRunGracefulShutdownDoesNotLoseDelivery(t *testing.T) {
+	st := &fakeStore{}
+	claimed := make(chan struct{}, 1)
+	var once sync.Once
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		once.Do(func() { claimed <- struct{}{} })
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(ctx context.Context, _ Event) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	d := newTestDispatcher(t, st, Options{
+		PollInterval:   5 * time.Millisecond,
+		RequestTimeout: 40 * time.Millisecond,
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-claimed
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(failed) != 0 {
+		t.Fatalf("delivered=%d failed=%d", len(delivered), len(failed))
+	}
+	if len(rescheduled) != 1 {
+		t.Fatalf("rescheduled = %d, want the shutdown-interrupted attempt recorded", len(rescheduled))
+	}
+}
+
+func TestRunOnceCorruptPayloadFailsTerminally(t *testing.T) {
+	tests := []struct {
+		name      string
+		payload   string
+		mutate    func(*store.ClaimedDelivery)
+		wantCause string
+	}{
+		{name: "empty", payload: ""},
+		{name: "invalid JSON", payload: `{"version":`},
+		{name: "unsupported version", payload: strings.Replace(string(openedPayloadFor(42)), `"version":1`, `"version":2`, 1), wantCause: "version"},
+		{name: "unknown event", payload: strings.Replace(string(openedPayloadFor(42)), `incident.opened`, `incident.updated`, 2), wantCause: "event type"},
+		{name: "missing monitor name", payload: strings.Replace(string(openedPayloadFor(42)), `"name":"API Health"`, `"name":""`, 1)},
+		{name: "mismatched event id", payload: strings.Replace(string(openedPayloadFor(42)), `incident.opened:42`, `incident.opened:99`, 1)},
+		{name: "oversized", payload: `{"version":1,"summary":"` + strings.Repeat("x", MaxPayloadBytes) + `"}`},
+		{
+			name:    "delivery monitor mismatch",
+			payload: string(openedPayloadFor(42)),
+			mutate: func(d *store.ClaimedDelivery) {
+				d.MonitorID = "other"
+			},
+			wantCause: "monitor",
+		},
+		{
+			name:    "trailing data",
+			payload: string(openedPayloadFor(42)) + `{}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &fakeStore{}
+			delivery := testDelivery("ops", 42, 0)
+			delivery.Payload = []byte(tt.payload)
+			if tt.mutate != nil {
+				tt.mutate(&delivery)
+			}
+			st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+				return []store.ClaimedDelivery{delivery}, nil
+			}
+			ch := &fakeChannel{id: "ops"}
+			d := newTestDispatcher(t, st, Options{}, ch)
+
+			if _, err := d.RunOnce(context.Background()); err != nil {
+				t.Fatalf("RunOnce: %v", err)
+			}
+			_, _, delivered, rescheduled, failed := st.snapshot()
+			if len(delivered) != 0 || len(rescheduled) != 0 {
+				t.Fatalf("delivered=%d rescheduled=%d, want terminal", len(delivered), len(rescheduled))
+			}
+			if len(failed) != 1 {
+				t.Fatalf("failed = %d, want 1", len(failed))
+			}
+			if !strings.Contains(failed[0].Reason, invalidPayloadReason) {
+				t.Errorf("reason = %q", failed[0].Reason)
+			}
+			if tt.wantCause != "" && !strings.Contains(failed[0].Reason, tt.wantCause) {
+				t.Errorf("reason = %q, want %q", failed[0].Reason, tt.wantCause)
+			}
+			if got := len(ch.sent()); got != 0 {
+				t.Errorf("channel received %d corrupt events", got)
+			}
+		})
+	}
+}
+
+func TestRunOnceUnknownChannelFailsTerminally(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ghost", 42, 0)}, nil
+	}
+	d := newTestDispatcher(t, st, Options{}, &fakeChannel{id: "ops"})
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(rescheduled) != 0 || len(failed) != 1 {
+		t.Fatalf("delivered=%d rescheduled=%d failed=%d", len(delivered), len(rescheduled), len(failed))
+	}
+	if failed[0].Reason != unknownChannelReason {
+		t.Errorf("reason = %q", failed[0].Reason)
+	}
+}
+
+func TestRunOnceRenewsLeaseDuringSlowSend(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		time.Sleep(25 * time.Millisecond)
+		return nil
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: 200 * time.Millisecond,
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+	d.renewEvery = 5 * time.Millisecond
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, renewals, delivered, _, failed := st.snapshot()
+	if len(renewals) == 0 {
+		t.Fatal("lease was not renewed during a slow send")
+	}
+	if len(delivered) != 1 || len(failed) != 0 {
+		t.Fatalf("delivered=%d failed=%d", len(delivered), len(failed))
+	}
+	if renewals[0].ChannelID != "ops" || renewals[0].Owner != "lease-owner" {
+		t.Errorf("renewal = %+v", renewals[0])
+	}
+	if want := fixedNow.Add(d.lease); !renewals[0].Expiry.Equal(want) {
+		t.Errorf("renewal expiry = %s, want %s", renewals[0].Expiry, want)
+	}
+}
+
+func TestRunOnceLostLeaseCancelsSendWithoutCompletion(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	st.renewFn = func(renewal) (bool, error) { return false, nil }
+	started := make(chan struct{}, 1)
+	ch := &fakeChannel{id: "ops", sendFn: func(ctx context.Context, _ Event) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout: time.Second,
+		MaxAttempts:    3,
+		BaseRetryDelay: time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, ch)
+	d.renewEvery = 5 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Errorf("RunOnce: %v", err)
+		}
+	}()
+	<-started
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lost lease did not cancel the send")
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(rescheduled) != 0 || len(failed) != 0 {
+		t.Fatalf("lost lease still wrote a completion: delivered=%d rescheduled=%d failed=%d",
+			len(delivered), len(rescheduled), len(failed))
+	}
+}
+
+func TestRunOnceStaleCompletionIsIgnored(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	st.markFn = func(completion) (bool, error) { return false, nil }
+	d := newTestDispatcher(t, st, Options{}, &fakeChannel{id: "ops"})
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 1 || len(rescheduled) != 0 || len(failed) != 0 {
+		t.Fatalf("delivered=%d rescheduled=%d failed=%d", len(delivered), len(rescheduled), len(failed))
+	}
+}
+
+func TestRunOnceBoundsConcurrentSends(t *testing.T) {
+	const deliveries = 5
+	channels := make([]Channel, 0, deliveries)
+	claimed := make([]store.ClaimedDelivery, 0, deliveries)
+	var active, peak atomic.Int32
+	sendFn := func(context.Context, Event) error {
+		current := active.Add(1)
+		for {
+			observed := peak.Load()
+			if current <= observed || peak.CompareAndSwap(observed, current) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		active.Add(-1)
+		return nil
+	}
+	for i := 0; i < deliveries; i++ {
+		id := fmt.Sprintf("channel-%d", i)
+		channels = append(channels, &fakeChannel{id: id, sendFn: sendFn})
+		claimed = append(claimed, testDelivery(id, 42, 0))
+	}
+
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) { return claimed, nil }
+	d := newTestDispatcher(t, st, Options{Concurrency: 2}, channels...)
+
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if got := peak.Load(); got > 2 {
+		t.Fatalf("peak concurrency = %d, want at most 2", got)
+	}
+	if got := active.Load(); got != 0 {
+		t.Fatalf("active after batch = %d", got)
+	}
+	_, _, delivered, _, _ := st.snapshot()
+	if len(delivered) != deliveries {
+		t.Fatalf("delivered = %d, want %d", len(delivered), deliveries)
+	}
+}
+
+func TestRunOnceDoesNotHoldClaimDuringSend(t *testing.T) {
+	var inClaim atomic.Bool
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		inClaim.Store(true)
+		defer inClaim.Store(false)
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		if inClaim.Load() {
+			t.Error("send started while ClaimDeliveries was still active")
+		}
+		return nil
+	}}
+	d := newTestDispatcher(t, st, Options{}, ch)
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+}
+
+func TestRunOnceClaimError(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return nil, errors.New("database unavailable")
+	}
+	d := newTestDispatcher(t, st, Options{}, &fakeChannel{id: "ops"})
+	if _, err := d.RunOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "database unavailable") {
+		t.Fatalf("RunOnce error = %v", err)
+	}
+}
+
+func TestRunContinuesAfterClaimError(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return nil, errors.New("database unavailable")
+	}
+	d := newTestDispatcher(t, st, Options{PollInterval: 5 * time.Millisecond}, &fakeChannel{id: "ops"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v, want nil after cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	claims, _, _, _, _ := st.snapshot()
+	if len(claims) < 2 {
+		t.Fatalf("claim attempts = %d, want at least 2", len(claims))
+	}
+}
+
+func TestRunWithoutChannelsWaitsForCancellation(t *testing.T) {
+	d := newTestDispatcher(t, &fakeStore{}, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+func TestNilContextRejected(t *testing.T) {
+	d := newTestDispatcher(t, &fakeStore{}, Options{}, &fakeChannel{id: "ops"})
+	if err := d.Run(nil); err == nil {
+		t.Fatal("Run(nil) accepted")
+	}
+	if _, err := d.RunOnce(nil); err == nil {
+		t.Fatal("RunOnce(nil) accepted")
+	}
+}
+
+func TestRetryDelay(t *testing.T) {
+	d := newTestDispatcher(t, &fakeStore{}, Options{
+		BaseRetryDelay: 10 * time.Second,
+		MaxRetryDelay:  time.Minute,
+	}, &fakeChannel{id: "ops"})
+
+	tests := []struct {
+		attempt    int
+		retryAfter time.Duration
+		want       time.Duration
+	}{
+		{attempt: 1, want: 10 * time.Second},
+		{attempt: 2, want: 20 * time.Second},
+		{attempt: 3, want: 40 * time.Second},
+		{attempt: 4, want: time.Minute},
+		{attempt: 100, want: time.Minute},
+		{attempt: 1, retryAfter: 30 * time.Second, want: 30 * time.Second},
+		{attempt: 1, retryAfter: 10 * time.Minute, want: time.Minute},
+		{attempt: 1, retryAfter: -time.Second, want: 10 * time.Second},
+	}
+	for _, tt := range tests {
+		if got := d.retryDelay(tt.attempt, tt.retryAfter); got != tt.want {
+			t.Errorf("retryDelay(%d, %s) = %s, want %s", tt.attempt, tt.retryAfter, got, tt.want)
+		}
+	}
+}
