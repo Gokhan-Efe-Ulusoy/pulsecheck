@@ -45,6 +45,9 @@ type Config struct {
 	SuccessThreshold int
 	RetentionDays    int
 	Monitors         []Monitor
+	// Notifications is nil when the configuration has no notifications
+	// section. A nil value preserves the pre-notification behavior.
+	Notifications *Notifications
 }
 
 // Monitor is one monitored endpoint.
@@ -78,13 +81,14 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type rawConfig struct {
-	Workers          *int         `yaml:"workers"`
-	QueueSize        *int         `yaml:"queue_size"`
-	StateFile        *string      `yaml:"state_file"`
-	FailureThreshold *int         `yaml:"failure_threshold"`
-	SuccessThreshold *int         `yaml:"success_threshold"`
-	RetentionDays    *int         `yaml:"retention_days"`
-	Monitors         []rawMonitor `yaml:"monitors"`
+	Workers          *int              `yaml:"workers"`
+	QueueSize        *int              `yaml:"queue_size"`
+	StateFile        *string           `yaml:"state_file"`
+	FailureThreshold *int              `yaml:"failure_threshold"`
+	SuccessThreshold *int              `yaml:"success_threshold"`
+	RetentionDays    *int              `yaml:"retention_days"`
+	Monitors         []rawMonitor      `yaml:"monitors"`
+	Notifications    *rawNotifications `yaml:"notifications"`
 }
 
 type rawMonitor struct {
@@ -392,6 +396,13 @@ func applyDefaults(raw *rawConfig) (*Config, error) {
 	if len(requestProblems) > 0 {
 		return nil, errors.Join(requestProblems...)
 	}
+
+	notifications, err := applyNotificationDefaults(raw.Notifications)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Notifications = notifications
+
 	return cfg, nil
 }
 
@@ -422,6 +433,11 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Monitors) == 0 {
 		add("monitors must contain at least one entry")
+	}
+	if c.Notifications != nil {
+		if err := c.Notifications.Validate(); err != nil {
+			add("notifications: %v", err)
+		}
 	}
 
 	seen := make(map[string]int, len(c.Monitors))
