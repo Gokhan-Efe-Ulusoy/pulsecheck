@@ -438,6 +438,25 @@ func TestNotificationPayloadTruncatesAndStripsControl(t *testing.T) {
 	}
 }
 
+func TestBuildNotificationPayloadFallsBackToMonitorID(t *testing.T) {
+	body, err := buildNotificationPayload(&Notification{
+		Type:           NotificationIncidentOpened,
+		MonitorName:    "   ",
+		PreviousStatus: state.Up,
+		CurrentStatus:  state.Down,
+	}, "api", 7, testNow)
+	if err != nil {
+		t.Fatalf("buildNotificationPayload: %v", err)
+	}
+	var payload notificationPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("payload JSON: %v", err)
+	}
+	if payload.Monitor.Name != "api" {
+		t.Errorf("monitor name = %q, want the monitor ID", payload.Monitor.Name)
+	}
+}
+
 func TestClaimDeliveriesLeasesAndExcludesActive(t *testing.T) {
 	s := openClean(t)
 	syncOne(t, s, "api", testNow)

@@ -217,6 +217,14 @@ func buildNotificationPayload(n *Notification, monitorID string, incidentID int6
 		return nil, errors.New("store: notification incident ID must be positive")
 	}
 
+	name := truncateText(sanitizeText(n.MonitorName), maxNotificationNameRunes)
+	if name == "" {
+		// The decoder requires a display name. Config defaults it to the
+		// monitor ID, but an explicitly empty YAML name must not produce an
+		// undeliverable payload.
+		name = monitorID
+	}
+
 	payload := notificationPayload{
 		Version:    notificationPayloadVersion,
 		EventID:    FormatEventID(n.Type, incidentID),
@@ -224,7 +232,7 @@ func buildNotificationPayload(n *Notification, monitorID string, incidentID int6
 		OccurredAt: occurredAt.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
 		Monitor: notificationMonitor{
 			ID:   monitorID,
-			Name: truncateText(sanitizeText(n.MonitorName), maxNotificationNameRunes),
+			Name: name,
 		},
 		Incident: notificationIncident{ID: incidentID},
 		Status: notificationStatus{
