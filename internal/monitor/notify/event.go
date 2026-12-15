@@ -210,6 +210,39 @@ func (e Event) Validate() error {
 	return nil
 }
 
+// Payload returns the version 1 JSON contract stored in the outbox. It is the
+// exact body a generic webhook delivers, so the persisted contract and the
+// external contract cannot drift. The event is validated first and the payload
+// never contains channel configuration or secrets.
+func (e Event) Payload() ([]byte, error) {
+	if err := e.Validate(); err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(rawEvent{
+		Version: PayloadVersion,
+		EventID: e.ID,
+		Event:   string(e.Type),
+		// Match the store writer: UTC, millisecond precision, RFC3339Nano. A
+		// re-marshalled outbox event is therefore byte-identical to the
+		// persisted contract.
+		OccurredAt: e.OccurredAt.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
+		Monitor: rawMonitor{
+			ID:   e.Monitor.ID,
+			Name: e.Monitor.Name,
+		},
+		Incident: rawIncident{ID: e.Incident.ID},
+		Status: rawStatus{
+			Previous: string(e.Status.Previous),
+			Current:  string(e.Status.Current),
+		},
+		Summary: e.Summary,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("notify: marshal notification payload: %w", err)
+	}
+	return body, nil
+}
+
 // validateText enforces rune limits and rejects control characters so a
 // malformed outbox row cannot inject terminal escapes or line breaks into a
 // channel message.

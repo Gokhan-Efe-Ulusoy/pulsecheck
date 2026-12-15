@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -174,6 +175,67 @@ func TestEventValidateRejectsBuiltEvent(t *testing.T) {
 	modified.Type = "incident.updated"
 	if err := modified.Validate(); !errors.Is(err, ErrUnknownEventType) {
 		t.Fatalf("error = %v, want unknown event", err)
+	}
+}
+
+func TestEventPayloadRoundTrip(t *testing.T) {
+	original, err := DecodeEvent([]byte(resolvedPayload))
+	if err != nil {
+		t.Fatalf("DecodeEvent: %v", err)
+	}
+	body, err := original.Payload()
+	if err != nil {
+		t.Fatalf("Payload: %v", err)
+	}
+	if len(body) > MaxPayloadBytes {
+		t.Fatalf("payload is %d bytes, limit is %d", len(body), MaxPayloadBytes)
+	}
+
+	decoded, err := DecodeEvent(body)
+	if err != nil {
+		t.Fatalf("round-tripped payload is invalid: %v", err)
+	}
+	if decoded.ID != original.ID || decoded.Type != original.Type {
+		t.Fatalf("identity = %+v, want %+v", decoded, original)
+	}
+	if decoded.Monitor != original.Monitor || decoded.Incident != original.Incident || decoded.Status != original.Status {
+		t.Fatalf("metadata = %+v, want %+v", decoded, original)
+	}
+	if decoded.Summary != original.Summary || !decoded.OccurredAt.Equal(original.OccurredAt) {
+		t.Fatalf("content = %+v, want %+v", decoded, original)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("payload JSON: %v", err)
+	}
+	if raw["version"] != float64(PayloadVersion) {
+		t.Fatalf("version = %v, want %d", raw["version"], PayloadVersion)
+	}
+	if raw["event_id"] != original.ID || raw["event"] != string(original.Type) {
+		t.Fatalf("payload identity = %v/%v", raw["event_id"], raw["event"])
+	}
+}
+
+func TestEventPayloadRejectsInvalidEvent(t *testing.T) {
+	if _, err := (Event{}).Payload(); err == nil {
+		t.Fatal("zero event produced a payload")
+	}
+
+	invalid := Event{
+		Version:    PayloadVersion,
+		ID:         "incident.opened:41",
+		Type:       EventIncidentOpened,
+		OccurredAt: time.Now().UTC(),
+		Monitor:    Monitor{ID: "api", Name: "API"},
+		Incident:   Incident{ID: 42},
+		Status:     Status{Previous: state.Up, Current: state.Down},
+		Summary:    "secret-summary",
+	}
+	if _, err := invalid.Payload(); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("error = %v, want invalid payload", err)
+	} else if strings.Contains(err.Error(), invalid.Summary) {
+		t.Fatalf("error leaked summary: %v", err)
 	}
 }
 
