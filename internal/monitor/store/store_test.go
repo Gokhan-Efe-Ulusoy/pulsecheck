@@ -163,15 +163,15 @@ func TestMigrationIsIdempotent(t *testing.T) {
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatalf("second Migrate: %v", err)
 	}
-	if got := countRows(t, s, "schema_migrations"); got != 2 {
-		t.Fatalf("schema_migrations rows = %d, want 2", got)
+	if got := countRows(t, s, "schema_migrations"); got != 3 {
+		t.Fatalf("schema_migrations rows = %d, want 3", got)
 	}
 	var version int
 	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("latest version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("latest version = %d, want 3", version)
 	}
 }
 
@@ -232,8 +232,8 @@ func TestMigrationFromV1PreservesHistory(t *testing.T) {
 		}
 	}()
 
-	if got := countRows(t, s2, "schema_migrations"); got != 2 {
-		t.Fatalf("schema_migrations rows = %d, want 2", got)
+	if got := countRows(t, s2, "schema_migrations"); got != 3 {
+		t.Fatalf("schema_migrations rows = %d, want 3", got)
 	}
 	if got := countRows(t, s2, "check_results"); got != 3 {
 		t.Fatalf("check_results rows after migration = %d, want 3", got)
@@ -331,6 +331,93 @@ func TestMigrationFromV1PreservesHistory(t *testing.T) {
 	}
 	if _, err := s2.db.Exec(`DELETE FROM monitors WHERE id = 'api'`); err == nil {
 		t.Error("ON DELETE RESTRICT was lost during migration")
+	}
+}
+
+// TestMigrationFromV2PreservesHistory builds a database with the original two
+// migrations, seeds monitors, results, and an incident, then applies migration
+// 0003. History must survive and the outbox tables must be usable immediately.
+func TestMigrationFromV2PreservesHistory(t *testing.T) {
+	path := testPath(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	s := openV1(t, path)
+	body, err := migrationFS.ReadFile("migrations/0002_check_failed_status.sql")
+	if err != nil {
+		t.Fatalf("read v2 migration: %v", err)
+	}
+	if _, err := s.db.Exec(string(body)); err != nil {
+		t.Fatalf("apply v2 schema: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?)`,
+		now.UnixMilli()); err != nil {
+		t.Fatalf("record v2 migration: %v", err)
+	}
+	insertMonitor(t, s, "api")
+	insertResult(t, s, "api", now.UnixMilli())
+	if _, err := s.db.Exec(`
+		INSERT INTO incidents (monitor_id, started_at, cause, created_at)
+		VALUES ('api', ?, 'old incident', ?)`, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatalf("insert incident: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close v2 database: %v", err)
+	}
+
+	s2 := openAt(t, path)
+	defer func() {
+		if err := s2.Close(); err != nil {
+			t.Errorf("close migrated database: %v", err)
+		}
+	}()
+
+	if got := countRows(t, s2, "schema_migrations"); got != 3 {
+		t.Fatalf("schema_migrations rows = %d, want 3", got)
+	}
+	if got := countRows(t, s2, "monitors"); got != 1 {
+		t.Errorf("monitors after migration = %d, want 1", got)
+	}
+	if got := countRows(t, s2, "check_results"); got != 1 {
+		t.Errorf("check_results after migration = %d, want 1", got)
+	}
+	if got := countRows(t, s2, "incidents"); got != 1 {
+		t.Errorf("incidents after migration = %d, want 1", got)
+	}
+
+	var incidentID int64
+	if err := s2.db.QueryRow(`SELECT id FROM incidents WHERE monitor_id = 'api'`).Scan(&incidentID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s2.db.Exec(`
+		INSERT INTO notification_events
+			(event_type, monitor_id, incident_id, occurred_at, payload_version, payload_json, created_at)
+		VALUES ('incident.opened', 'api', ?, ?, 1, '{"version":1}', ?)`,
+		incidentID, now.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		t.Fatalf("insert migrated notification event: %v", err)
+	}
+	eventID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.db.Exec(`
+		INSERT INTO notification_deliveries
+			(event_id, channel_id, status, attempts, next_attempt_at, updated_at)
+		VALUES (?, 'ops', 'PENDING', 0, ?, ?)`,
+		eventID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatalf("insert migrated notification delivery: %v", err)
+	}
+
+	// A delivery must cascade with its event, but incident history stays.
+	if _, err := s2.db.Exec(`DELETE FROM notification_events WHERE id = ?`, eventID); err != nil {
+		t.Fatalf("delete notification event: %v", err)
+	}
+	if got := countRows(t, s2, "notification_deliveries"); got != 0 {
+		t.Errorf("notification_deliveries after cascade = %d, want 0", got)
+	}
+	if got := countRows(t, s2, "incidents"); got != 1 {
+		t.Errorf("incidents after cascade = %d, want 1", got)
 	}
 }
 
@@ -485,8 +572,8 @@ func TestMigrationFailureRollsBack(t *testing.T) {
 	if err := s2.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate after removing the conflict: %v", err)
 	}
-	if got := countRows(t, s2, "schema_migrations"); got != 2 {
-		t.Errorf("schema_migrations after retry = %d, want 2", got)
+	if got := countRows(t, s2, "schema_migrations"); got != 3 {
+		t.Errorf("schema_migrations after retry = %d, want 3", got)
 	}
 	if got := countRows(t, s2, "check_results"); got != 2 {
 		t.Errorf("check_results after retry = %d, want 2", got)
