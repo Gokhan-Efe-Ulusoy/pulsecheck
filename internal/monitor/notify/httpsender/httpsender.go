@@ -52,18 +52,21 @@ type Options struct {
 	// link-local, multicast, unspecified, and transition addresses. It is
 	// intended only for explicitly self-hosted endpoints.
 	AllowPrivateNetworks bool
-	// AllowInsecure permits plaintext HTTP and disables TLS certificate
-	// verification. TLS 1.2 remains the minimum. It is intended only for
-	// explicitly trusted endpoints.
-	AllowInsecure bool
+	// AllowPlaintext permits http:// endpoints. It has no effect on TLS
+	// certificate verification and is independent of InsecureSkipVerify.
+	AllowPlaintext bool
+	// InsecureSkipVerify disables TLS certificate verification for https://
+	// endpoints. TLS 1.2 remains the minimum and http:// still requires
+	// AllowPlaintext. It is intended only for explicitly trusted endpoints.
+	InsecureSkipVerify bool
 	// RootCAs optionally replaces the system trust store for HTTPS.
 	RootCAs *x509.CertPool
 }
 
 // String renders the options without exposing any secret material.
 func (o Options) String() string {
-	return fmt.Sprintf("httpsender.Options(timeout=%s, allow_private_networks=%t, allow_insecure=%t)",
-		o.Timeout, o.AllowPrivateNetworks, o.AllowInsecure)
+	return fmt.Sprintf("httpsender.Options(timeout=%s, allow_private_networks=%t, allow_plaintext=%t, insecure_skip_verify=%t)",
+		o.Timeout, o.AllowPrivateNetworks, o.AllowPlaintext, o.InsecureSkipVerify)
 }
 
 // GoString implements fmt.GoStringer for %#v formatting.
@@ -83,6 +86,11 @@ type Request struct {
 	URL    string
 	Header http.Header
 	Body   []byte
+	// ReadSuccessBody opts into reading a bounded copy of a 2xx response body
+	// for adapters whose endpoints report application failures inside a 2xx
+	// JSON envelope. It is off by default so ordinary success responses are
+	// not delayed by a slow body.
+	ReadSuccessBody bool
 }
 
 // MethodOrDefault returns the effective HTTP method.
@@ -102,12 +110,15 @@ func (r Request) String() string {
 // GoString implements fmt.GoStringer for %#v formatting.
 func (r Request) GoString() string { return r.String() }
 
-// Response is the bounded result of one request. Body is populated only for
-// non-2xx responses and is untrusted; it must not be logged.
+// Response is the bounded result of one request. Body is populated for non-2xx
+// responses and, when Request.ReadSuccessBody is set, for 2xx responses too. It
+// is untrusted and must not be logged. BodyTruncated reports that the endpoint
+// sent more than MaxResponseBodyBytes, so Body holds only a prefix.
 type Response struct {
-	StatusCode int
-	RetryAfter time.Duration
-	Body       []byte
+	StatusCode    int
+	RetryAfter    time.Duration
+	Body          []byte
+	BodyTruncated bool
 }
 
 // String renders the response without exposing its body.
@@ -124,9 +135,9 @@ func (r *Response) GoString() string { return r.String() }
 
 // Sender is a hardened HTTP client. It is safe for concurrent use.
 type Sender struct {
-	client        *http.Client
-	timeout       time.Duration
-	allowInsecure bool
+	client         *http.Client
+	timeout        time.Duration
+	allowPlaintext bool
 }
 
 var _ Doer = (*Sender)(nil)
@@ -155,8 +166,9 @@ func New(opts Options) (*Sender, error) {
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    opts.RootCAs,
-			// Explicit opt-in via allow_insecure. TLS 1.2 is still enforced.
-			InsecureSkipVerify: opts.AllowInsecure, //nolint:gosec
+			// Explicit opt-in via insecure_skip_verify. TLS 1.2 is still
+			// enforced, and this does not permit plaintext HTTP.
+			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec
 		},
 		TLSHandshakeTimeout:    opts.Timeout,
 		ResponseHeaderTimeout:  opts.Timeout,
@@ -177,9 +189,9 @@ func New(opts Options) (*Sender, error) {
 	}
 
 	return &Sender{
-		client:        client,
-		timeout:       opts.Timeout,
-		allowInsecure: opts.AllowInsecure,
+		client:         client,
+		timeout:        opts.Timeout,
+		allowPlaintext: opts.AllowPlaintext,
 	}, nil
 }
 
@@ -229,7 +241,7 @@ func (s *Sender) Do(ctx context.Context, req Request) (*Response, error) {
 	if resp == nil {
 		return nil, fmt.Errorf("%w: no response", ErrTransport)
 	}
-	return s.response(resp)
+	return s.response(resp, req.ReadSuccessBody)
 }
 
 func (s *Sender) validate(req Request) (string, *url.URL, []byte, error) {
@@ -237,7 +249,7 @@ func (s *Sender) validate(req Request) (string, *url.URL, []byte, error) {
 	if method != http.MethodPost {
 		return "", nil, nil, fmt.Errorf("%w: method %q is not supported", ErrInvalidRequest, method)
 	}
-	parsed, err := ParseURL(req.URL, s.allowInsecure)
+	parsed, err := ParseURL(req.URL, s.allowPlaintext)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -251,18 +263,21 @@ func (s *Sender) validate(req Request) (string, *url.URL, []byte, error) {
 	return method, parsed, req.Body, nil
 }
 
-func (s *Sender) response(resp *http.Response) (*Response, error) {
+func (s *Sender) response(resp *http.Response, readSuccessBody bool) (*Response, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	result := &Response{StatusCode: resp.StatusCode, RetryAfter: retryAfter}
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
-		// Do not read a successful body: a slow body would turn a successful
-		// delivery into a timeout after the server already accepted it.
+		if readSuccessBody {
+			// Opt-in only: a slow body must not turn an ordinary successful
+			// delivery into a timeout after the server already accepted it.
+			result.Body, result.BodyTruncated = readBounded(resp.Body, MaxResponseBodyBytes)
+		}
 		return result, nil
 	}
 
-	result.Body = readBounded(resp.Body, MaxResponseBodyBytes)
+	result.Body, result.BodyTruncated = readBounded(resp.Body, MaxResponseBodyBytes)
 	return result, &StatusError{
 		Code:       resp.StatusCode,
 		RetryAfter: retryAfter,
@@ -350,12 +365,17 @@ func (s *Sender) failure(resp *http.Response, err error) (*Response, error) {
 	return nil, fmt.Errorf("%w: request failed", ErrTransport)
 }
 
-func readBounded(r io.Reader, limit int) []byte {
+// readBounded reads at most limit bytes and reports whether the reader had
+// more data, so callers can reject an oversized body without buffering it.
+func readBounded(r io.Reader, limit int) ([]byte, bool) {
 	if r == nil || limit <= 0 {
-		return nil
+		return nil, false
 	}
-	body, _ := io.ReadAll(io.LimitReader(r, int64(limit)))
-	return body
+	body, _ := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if len(body) > limit {
+		return body[:limit], true
+	}
+	return body, false
 }
 
 func cloneHeaders(header http.Header) http.Header {
@@ -397,9 +417,10 @@ func parseRetryAfterAt(value string, now time.Time) time.Duration {
 }
 
 // ParseURL validates and parses a notification endpoint. HTTPS is required
-// unless allowInsecure is true. Credentials, fragments, opaque forms, invalid
-// ports, and control characters are rejected.
-func ParseURL(raw string, allowInsecure bool) (*url.URL, error) {
+// unless allowPlaintext is true; allowPlaintext never affects TLS certificate
+// verification. Credentials, fragments, opaque forms, invalid ports, and
+// control characters are rejected.
+func ParseURL(raw string, allowPlaintext bool) (*url.URL, error) {
 	if raw == "" || raw != strings.TrimSpace(raw) || len(raw) > MaxURLLength {
 		return nil, fmt.Errorf("%w: URL is empty, padded, or too long", ErrURLNotAllowed)
 	}
@@ -423,8 +444,8 @@ func ParseURL(raw string, allowInsecure bool) (*url.URL, error) {
 	switch scheme {
 	case "https":
 	case "http":
-		if !allowInsecure {
-			return nil, fmt.Errorf("%w: HTTP requires allow_insecure", ErrUnsupportedScheme)
+		if !allowPlaintext {
+			return nil, fmt.Errorf("%w: HTTP requires allow_plaintext", ErrUnsupportedScheme)
 		}
 	default:
 		return nil, fmt.Errorf("%w: only HTTPS is supported by default", ErrUnsupportedScheme)
@@ -452,8 +473,8 @@ func ParseURL(raw string, allowInsecure bool) (*url.URL, error) {
 }
 
 // ValidateURL reports whether raw is an acceptable notification endpoint.
-func ValidateURL(raw string, allowInsecure bool) error {
-	_, err := ParseURL(raw, allowInsecure)
+func ValidateURL(raw string, allowPlaintext bool) error {
+	_, err := ParseURL(raw, allowPlaintext)
 	return err
 }
 

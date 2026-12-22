@@ -44,8 +44,12 @@ type Options struct {
 	Embeds bool
 	// AllowPrivateNetworks lifts the default block on internal destinations.
 	AllowPrivateNetworks bool
-	// AllowInsecure permits plaintext HTTP and skips certificate verification.
-	AllowInsecure bool
+	// AllowPlaintext permits plaintext http:// webhooks. It never disables
+	// TLS certificate verification, which requires InsecureSkipVerify.
+	AllowPlaintext bool
+	// InsecureSkipVerify disables TLS certificate verification for https://
+	// webhooks. It never permits plaintext HTTP. TLS 1.2 remains the minimum.
+	InsecureSkipVerify bool
 	// Timeout is an optional hard cap. Zero relies on the dispatcher's context.
 	Timeout time.Duration
 	// RootCAs optionally replaces the system trust store.
@@ -56,8 +60,8 @@ type Options struct {
 
 // String renders the options without exposing the webhook URL.
 func (o Options) String() string {
-	return fmt.Sprintf("discord.Options(id=%q, webhook_url=[REDACTED], embeds=%t, allow_private_networks=%t, allow_insecure=%t, timeout=%s)",
-		o.ID, o.Embeds, o.AllowPrivateNetworks, o.AllowInsecure, o.Timeout)
+	return fmt.Sprintf("discord.Options(id=%q, webhook_url=[REDACTED], embeds=%t, allow_private_networks=%t, allow_plaintext=%t, insecure_skip_verify=%t, timeout=%s)",
+		o.ID, o.Embeds, o.AllowPrivateNetworks, o.AllowPlaintext, o.InsecureSkipVerify, o.Timeout)
 }
 
 // GoString implements fmt.GoStringer for %#v formatting.
@@ -82,7 +86,7 @@ func New(opts Options) (*Discord, error) {
 	if opts.Timeout < 0 {
 		return nil, errors.New("discord: timeout must not be negative")
 	}
-	if err := httpsender.ValidateURL(opts.WebhookURL, opts.AllowInsecure); err != nil {
+	if err := httpsender.ValidateURL(opts.WebhookURL, opts.AllowPlaintext); err != nil {
 		return nil, fmt.Errorf("discord: invalid webhook URL: %w", err)
 	}
 
@@ -92,7 +96,8 @@ func New(opts Options) (*Discord, error) {
 		sender, err = httpsender.New(httpsender.Options{
 			Timeout:              opts.Timeout,
 			AllowPrivateNetworks: opts.AllowPrivateNetworks,
-			AllowInsecure:        opts.AllowInsecure,
+			AllowPlaintext:       opts.AllowPlaintext,
+			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RootCAs:              opts.RootCAs,
 		})
 		if err != nil {

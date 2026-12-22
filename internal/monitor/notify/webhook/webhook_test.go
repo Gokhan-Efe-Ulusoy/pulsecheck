@@ -63,7 +63,8 @@ func TestNewValidatesConfiguration(t *testing.T) {
 		{name: "padded id", opts: Options{ID: " ops ", URL: valid.URL, Sender: valid.Sender}, wantErr: true},
 		{name: "empty URL", opts: Options{ID: "ops", Sender: valid.Sender}, wantErr: true},
 		{name: "plaintext blocked", opts: Options{ID: "ops", URL: "http://example.com/hook", Sender: valid.Sender}, wantErr: true},
-		{name: "plaintext allowed", opts: Options{ID: "ops", URL: "http://example.com/hook", AllowInsecure: true, Sender: valid.Sender}},
+		{name: "plaintext allowed", opts: Options{ID: "ops", URL: "http://example.com/hook", AllowPlaintext: true, Sender: valid.Sender}},
+		{name: "insecure skip verify does not allow plaintext", opts: Options{ID: "ops", URL: "http://example.com/hook", InsecureSkipVerify: true, Sender: valid.Sender}, wantErr: true},
 		{name: "credentials", opts: Options{ID: "ops", URL: "https://user:super-secret@example.com/hook", Sender: valid.Sender}, wantErr: true},
 		{name: "reserved header", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"Host": {"evil"}}, Sender: valid.Sender}, wantErr: true},
 		{name: "content type", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"Content-Type": {"text/plain"}}, Sender: valid.Sender}, wantErr: true},
@@ -127,7 +128,7 @@ func TestSendDeliversVersionedPayload(t *testing.T) {
 		ID:                   "ops",
 		URL:                  server.URL + "/hook",
 		Headers:              http.Header{"Authorization": {"Bearer header-secret"}},
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -192,9 +193,9 @@ func TestSendUsesHardenedTransport(t *testing.T) {
 	defer server.Close()
 
 	blocked, err := New(Options{
-		ID:            "ops",
-		URL:           server.URL,
-		AllowInsecure: true,
+		ID:             "ops",
+		URL:            server.URL,
+		AllowPlaintext: true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -217,7 +218,7 @@ func TestSendUsesHardenedTransport(t *testing.T) {
 	allowed, err := New(Options{
 		ID:                   "ops",
 		URL:                  server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -280,7 +281,7 @@ func TestSendClassifiesHTTPStatus(t *testing.T) {
 				ID:                   "ops",
 				URL:                  server.URL + "/hook/super-secret-token",
 				Headers:              http.Header{"Authorization": {"Bearer header-secret"}},
-				AllowInsecure:        true,
+				AllowPlaintext:       true,
 				AllowPrivateNetworks: true,
 			})
 			if err != nil {
@@ -383,7 +384,7 @@ func TestSendTimeoutIsTransient(t *testing.T) {
 	w, err := New(Options{
 		ID:                   "ops",
 		URL:                  server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 		Timeout:              30 * time.Millisecond,
 	})
@@ -493,7 +494,7 @@ func TestSendConcurrent(t *testing.T) {
 	w, err := New(Options{
 		ID:                   "ops",
 		URL:                  server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +23,11 @@ const (
 	DefaultConcurrency     = 4
 	DefaultPollInterval    = 5 * time.Second
 	DefaultRequestTimeout  = 10 * time.Second
+	DefaultShutdownTimeout = 15 * time.Second
 	DefaultMaxAttempts     = 8
 	DefaultBaseRetryDelay  = 30 * time.Second
 	DefaultMaxRetryDelay   = time.Hour
+	DefaultJitter          = 0.2
 	leaseGrace             = 30 * time.Second
 	minRenewInterval       = time.Second
 	storeWriteTimeout      = 10 * time.Second
@@ -62,22 +66,34 @@ type Options struct {
 	Concurrency     int
 	PollInterval    time.Duration
 	RequestTimeout  time.Duration
+	// ShutdownTimeout bounds how long Run waits for in-flight deliveries after
+	// its context is canceled. Zero selects DefaultShutdownTimeout.
+	ShutdownTimeout time.Duration
 	MaxAttempts     int
 	BaseRetryDelay  time.Duration
 	MaxRetryDelay   time.Duration
-	Logger          *slog.Logger
+	// Jitter is the fraction of the exponential retry delay that may be
+	// randomized, in [0, 1]. Nil selects DefaultJitter; a pointer to zero
+	// disables jitter for deterministic backoff.
+	Jitter *float64
+	// Rand returns a sample in [0, 1] used for jitter. It defaults to
+	// math/rand/v2.Float64 and is injectable for deterministic tests.
+	Rand   func() float64
+	Logger *slog.Logger
 	// Now is injectable for deterministic tests. It defaults to time.Now.
 	Now func() time.Time
 }
 
 type settings struct {
-	batchSize      int
-	concurrency    int
-	pollInterval   time.Duration
-	requestTimeout time.Duration
-	maxAttempts    int
-	baseRetryDelay time.Duration
-	maxRetryDelay  time.Duration
+	batchSize       int
+	concurrency     int
+	pollInterval    time.Duration
+	requestTimeout  time.Duration
+	shutdownTimeout time.Duration
+	maxAttempts     int
+	baseRetryDelay  time.Duration
+	maxRetryDelay   time.Duration
+	jitter          float64
 }
 
 func (o Options) withDefaults() Options {
@@ -93,6 +109,9 @@ func (o Options) withDefaults() Options {
 	if o.RequestTimeout == 0 {
 		o.RequestTimeout = DefaultRequestTimeout
 	}
+	if o.ShutdownTimeout == 0 {
+		o.ShutdownTimeout = DefaultShutdownTimeout
+	}
 	if o.MaxAttempts == 0 {
 		o.MaxAttempts = DefaultMaxAttempts
 	}
@@ -101,6 +120,13 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxRetryDelay == 0 {
 		o.MaxRetryDelay = DefaultMaxRetryDelay
+	}
+	if o.Jitter == nil {
+		jitter := DefaultJitter
+		o.Jitter = &jitter
+	}
+	if o.Rand == nil {
+		o.Rand = rand.Float64
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -128,6 +154,9 @@ func (o Options) validate() error {
 	if o.RequestTimeout < 0 {
 		add("request timeout must not be negative")
 	}
+	if o.ShutdownTimeout < 0 {
+		add("shutdown timeout must not be negative")
+	}
 	if o.MaxAttempts < 0 {
 		add("max attempts must not be negative")
 	}
@@ -140,6 +169,14 @@ func (o Options) validate() error {
 	if o.MaxRetryDelay < o.BaseRetryDelay {
 		add("max retry delay must not be shorter than the base retry delay")
 	}
+	if o.Jitter != nil {
+		j := *o.Jitter
+		if math.IsNaN(j) || math.IsInf(j, 0) {
+			add("jitter must be a finite number")
+		} else if j < 0 || j > 1 {
+			add("jitter must be between 0 and 1")
+		}
+	}
 	if len(problems) == 0 {
 		return nil
 	}
@@ -151,6 +188,7 @@ func (o Options) validate() error {
 type Dispatcher struct {
 	store    Store
 	settings settings
+	rand     func() float64
 	logger   *slog.Logger
 	now      func() time.Time
 	channels map[string]Channel
@@ -190,14 +228,17 @@ func New(st Store, opts Options) (*Dispatcher, error) {
 	return &Dispatcher{
 		store: st,
 		settings: settings{
-			batchSize:      opts.BatchSize,
-			concurrency:    opts.Concurrency,
-			pollInterval:   opts.PollInterval,
-			requestTimeout: opts.RequestTimeout,
-			maxAttempts:    opts.MaxAttempts,
-			baseRetryDelay: opts.BaseRetryDelay,
-			maxRetryDelay:  opts.MaxRetryDelay,
+			batchSize:       opts.BatchSize,
+			concurrency:     opts.Concurrency,
+			pollInterval:    opts.PollInterval,
+			requestTimeout:  opts.RequestTimeout,
+			shutdownTimeout: opts.ShutdownTimeout,
+			maxAttempts:     opts.MaxAttempts,
+			baseRetryDelay:  opts.BaseRetryDelay,
+			maxRetryDelay:   opts.MaxRetryDelay,
+			jitter:          *opts.Jitter,
 		},
+		rand:       opts.Rand,
 		logger:     opts.Logger,
 		now:        opts.Now,
 		channels:   channels,
@@ -208,8 +249,11 @@ func New(st Store, opts Options) (*Dispatcher, error) {
 }
 
 // Run polls the outbox until ctx is canceled. A failed poll is logged and
-// retried; delivery failures never stop the loop. It returns after the current
-// batch has been drained and results persisted.
+// retried; delivery failures never stop the loop. When ctx is canceled, Run
+// stops claiming and waits for the current batch for at most ShutdownTimeout;
+// if that timeout expires, in-flight sends are canceled and recorded for retry.
+// It returns after the current batch has drained or the shutdown timeout has
+// elapsed.
 func (d *Dispatcher) Run(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("notify: context is required")
@@ -218,11 +262,32 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	}
+
+	// Sends are detached from the run context so a graceful shutdown can wait
+	// for the current attempt, but a shutdown timeout still cancels them.
+	sendParent, cancelSends := context.WithCancel(context.Background())
+	defer cancelSends()
+	shutdownDone := make(chan struct{})
+	defer close(shutdownDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			timer := time.NewTimer(d.settings.shutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				cancelSends()
+			case <-shutdownDone:
+			}
+		case <-shutdownDone:
+		}
+	}()
+
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		processed, err := d.RunOnce(ctx)
+		processed, err := d.runOnce(ctx, sendParent)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -250,6 +315,10 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 	if ctx == nil {
 		return 0, errors.New("notify: context is required")
 	}
+	return d.runOnce(ctx, context.WithoutCancel(ctx))
+}
+
+func (d *Dispatcher) runOnce(ctx, sendParent context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -267,11 +336,11 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	d.process(ctx, claimed)
+	d.process(ctx, sendParent, claimed)
 	return len(claimed), nil
 }
 
-func (d *Dispatcher) process(ctx context.Context, claimed []store.ClaimedDelivery) {
+func (d *Dispatcher) process(ctx, sendParent context.Context, claimed []store.ClaimedDelivery) {
 	sem := make(chan struct{}, d.settings.concurrency)
 	var wg sync.WaitGroup
 	for _, claimed := range claimed {
@@ -281,13 +350,13 @@ func (d *Dispatcher) process(ctx context.Context, claimed []store.ClaimedDeliver
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			d.deliver(ctx, claimed)
+			d.deliver(ctx, sendParent, claimed)
 		}()
 	}
 	wg.Wait()
 }
 
-func (d *Dispatcher) deliver(ctx context.Context, delivery store.ClaimedDelivery) {
+func (d *Dispatcher) deliver(ctx, sendParent context.Context, delivery store.ClaimedDelivery) {
 	channel, ok := d.channels[delivery.ChannelID]
 	if !ok {
 		// Claim filtering should make this impossible, but a channel removed
@@ -308,7 +377,7 @@ func (d *Dispatcher) deliver(ctx context.Context, delivery store.ClaimedDelivery
 		return
 	}
 
-	sendErr, leaseLost := d.send(ctx, channel, delivery, event)
+	sendErr, leaseLost := d.send(ctx, sendParent, channel, delivery, event)
 	if leaseLost {
 		return
 	}
@@ -320,16 +389,17 @@ func (d *Dispatcher) deliver(ctx context.Context, delivery store.ClaimedDelivery
 }
 
 // send applies the per-attempt timeout and keeps the lease alive while the
-// channel is working. The send context is detached from the run context so a
-// graceful shutdown waits for the current attempt instead of abandoning it;
-// the process exit path still relies on lease expiry for crash recovery.
+// channel is working. The send context is derived from sendParent rather than
+// the run context so a graceful shutdown waits for the current attempt, while
+// Run can still cancel it when the shutdown timeout expires. The process exit
+// path relies on lease expiry for crash recovery.
 func (d *Dispatcher) send(
-	ctx context.Context,
+	ctx, sendParent context.Context,
 	channel Channel,
 	delivery store.ClaimedDelivery,
 	event Event,
 ) (error, bool) {
-	sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), d.settings.requestTimeout)
+	sendCtx, cancelSend := context.WithTimeout(sendParent, d.settings.requestTimeout)
 	defer cancelSend()
 
 	var leaseLost atomic.Bool
@@ -496,8 +566,11 @@ func (d *Dispatcher) writeContext(ctx context.Context) (context.Context, context
 	return context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
 }
 
-// retryDelay computes capped exponential backoff. A server Retry-After hint
-// can lengthen but never shorten the wait, and both are capped.
+// retryDelay computes capped exponential backoff with optional jitter. The
+// jitter factor is symmetric around the base delay: it ranges from
+// (1 - jitter) to (1 + jitter) of the base. A server Retry-After hint can
+// lengthen but never shorten the wait, and the result is always capped at
+// MaxRetryDelay. Jitter 0 is deterministic.
 func (d *Dispatcher) retryDelay(attempt int, retryAfter time.Duration) time.Duration {
 	delay := d.settings.baseRetryDelay
 	for i := 1; i < attempt; i++ {
@@ -512,6 +585,25 @@ func (d *Dispatcher) retryDelay(attempt int, retryAfter time.Duration) time.Dura
 	}
 	if delay > d.settings.maxRetryDelay {
 		delay = d.settings.maxRetryDelay
+	}
+	if jitter := d.settings.jitter; jitter > 0 && d.rand != nil && delay > 0 {
+		sample := d.rand()
+		switch {
+		case math.IsNaN(sample) || sample < 0:
+			sample = 0
+		case sample > 1:
+			sample = 1
+		}
+		factor := 1 - jitter + 2*jitter*sample
+		scaled := float64(delay) * factor
+		switch {
+		case scaled <= 0:
+			delay = 0
+		case scaled >= float64(d.settings.maxRetryDelay):
+			delay = d.settings.maxRetryDelay
+		default:
+			delay = time.Duration(scaled)
+		}
 	}
 	if retryAfter > delay {
 		delay = retryAfter

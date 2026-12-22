@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/store"
 )
 
 var fixedNow = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+func jitterPtr(value float64) *float64 { return &value }
 
 type claimArgs struct {
 	Now      time.Time
@@ -240,10 +244,15 @@ func TestNewValidatesOptionsAndChannels(t *testing.T) {
 		{Concurrency: -1},
 		{PollInterval: -time.Second},
 		{RequestTimeout: -time.Second},
+		{ShutdownTimeout: -time.Second},
 		{MaxAttempts: -1},
 		{BaseRetryDelay: -time.Second},
 		{MaxRetryDelay: -time.Second},
 		{BaseRetryDelay: 2 * time.Hour, MaxRetryDelay: time.Hour},
+		{Jitter: jitterPtr(-0.1)},
+		{Jitter: jitterPtr(1.1)},
+		{Jitter: jitterPtr(math.NaN())},
+		{Jitter: jitterPtr(math.Inf(1))},
 	}
 	for _, opts := range tests {
 		if _, err := New(st, opts); err == nil {
@@ -258,9 +267,11 @@ func TestNewAppliesDefaultsAndLeaseFormula(t *testing.T) {
 		d.settings.concurrency != DefaultConcurrency ||
 		d.settings.pollInterval != DefaultPollInterval ||
 		d.settings.requestTimeout != DefaultRequestTimeout ||
+		d.settings.shutdownTimeout != DefaultShutdownTimeout ||
 		d.settings.maxAttempts != DefaultMaxAttempts ||
 		d.settings.baseRetryDelay != DefaultBaseRetryDelay ||
-		d.settings.maxRetryDelay != DefaultMaxRetryDelay {
+		d.settings.maxRetryDelay != DefaultMaxRetryDelay ||
+		d.settings.jitter != DefaultJitter {
 		t.Fatalf("defaults = %+v", d.settings)
 	}
 	if want := DefaultRequestTimeout + leaseGrace; d.lease != want {
@@ -396,6 +407,7 @@ func TestRunOnceTransientFailureReschedules(t *testing.T) {
 		MaxAttempts:    3,
 		BaseRetryDelay: 10 * time.Second,
 		MaxRetryDelay:  time.Minute,
+		Jitter:         jitterPtr(0),
 	}, ch)
 
 	if _, err := d.RunOnce(context.Background()); err != nil {
@@ -430,6 +442,7 @@ func TestRunOnceRetryAfterLengthensBackoff(t *testing.T) {
 		MaxAttempts:    3,
 		BaseRetryDelay: 10 * time.Second,
 		MaxRetryDelay:  5 * time.Minute,
+		Jitter:         jitterPtr(0),
 	}, ch)
 
 	if _, err := d.RunOnce(context.Background()); err != nil {
@@ -875,6 +888,7 @@ func TestRetryDelay(t *testing.T) {
 	d := newTestDispatcher(t, &fakeStore{}, Options{
 		BaseRetryDelay: 10 * time.Second,
 		MaxRetryDelay:  time.Minute,
+		Jitter:         jitterPtr(0),
 	}, &fakeChannel{id: "ops"})
 
 	tests := []struct {
@@ -895,5 +909,207 @@ func TestRetryDelay(t *testing.T) {
 		if got := d.retryDelay(tt.attempt, tt.retryAfter); got != tt.want {
 			t.Errorf("retryDelay(%d, %s) = %s, want %s", tt.attempt, tt.retryAfter, got, tt.want)
 		}
+	}
+}
+
+func TestRetryDelayJitterIsBoundedAndInjectable(t *testing.T) {
+	sample := 0.0
+	d := newTestDispatcher(t, &fakeStore{}, Options{
+		BaseRetryDelay: 10 * time.Second,
+		MaxRetryDelay:  25 * time.Second,
+		Jitter:         jitterPtr(0.2),
+		Rand:           func() float64 { return sample },
+	}, &fakeChannel{id: "ops"})
+
+	tests := []struct {
+		name       string
+		attempt    int
+		retryAfter time.Duration
+		sample     float64
+		want       time.Duration
+	}{
+		{name: "low sample shortens by jitter", attempt: 1, sample: 0, want: 8 * time.Second},
+		{name: "half sample is base", attempt: 1, sample: 0.5, want: 10 * time.Second},
+		{name: "high sample lengthens by jitter", attempt: 1, sample: 1, want: 12 * time.Second},
+		{name: "second attempt jittered", attempt: 2, sample: 0.5, want: 20 * time.Second},
+		{name: "cap after positive jitter", attempt: 3, sample: 1, want: 25 * time.Second},
+		{name: "retry after still a floor", attempt: 1, retryAfter: 20 * time.Second, sample: 0, want: 20 * time.Second},
+		{name: "retry after capped", attempt: 1, retryAfter: time.Hour, sample: 0, want: 25 * time.Second},
+		{name: "negative sample clamped", attempt: 1, sample: -1, want: 8 * time.Second},
+		{name: "oversized sample clamped", attempt: 1, sample: 2, want: 12 * time.Second},
+		{name: "NaN treated as zero", attempt: 1, sample: math.NaN(), want: 8 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sample = tt.sample
+			if got := d.retryDelay(tt.attempt, tt.retryAfter); got != tt.want {
+				t.Fatalf("retryDelay(%d, %s) = %s, want %s", tt.attempt, tt.retryAfter, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunOnceJitterDefaultAndExplicitZero(t *testing.T) {
+	run := func(t *testing.T, opts Options) time.Time {
+		t.Helper()
+		st := &fakeStore{}
+		st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+			return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+		}
+		ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+			return errors.New("connection refused")
+		}}
+		opts.RequestTimeout = time.Second
+		opts.MaxAttempts = 3
+		opts.BaseRetryDelay = 10 * time.Second
+		opts.MaxRetryDelay = time.Minute
+		opts.Rand = func() float64 { return 0 }
+		d := newTestDispatcher(t, st, opts, ch)
+		if _, err := d.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		_, _, _, rescheduled, _ := st.snapshot()
+		if len(rescheduled) != 1 {
+			t.Fatalf("rescheduled = %d, want 1", len(rescheduled))
+		}
+		return rescheduled[0].Next
+	}
+
+	if got, want := run(t, Options{}), fixedNow.Add(8*time.Second); !got.Equal(want) {
+		t.Errorf("default jitter next = %s, want %s", got, want)
+	}
+	if got, want := run(t, Options{Jitter: jitterPtr(0)}), fixedNow.Add(10*time.Second); !got.Equal(want) {
+		t.Errorf("zero jitter next = %s, want %s", got, want)
+	}
+}
+
+func TestDispatcherDefaultsMatchConfig(t *testing.T) {
+	d := newTestDispatcher(t, &fakeStore{}, Options{}, &fakeChannel{id: "ops"})
+	if d.settings.batchSize != config.DefaultNotificationBatchSize ||
+		d.settings.concurrency != config.DefaultNotificationConcurrency ||
+		d.settings.pollInterval != config.DefaultNotificationPollInterval ||
+		d.settings.requestTimeout != config.DefaultNotificationRequestTimeout ||
+		d.settings.shutdownTimeout != config.DefaultNotificationShutdownTimeout ||
+		d.settings.maxAttempts != config.DefaultNotificationMaxAttempts ||
+		d.settings.baseRetryDelay != config.DefaultNotificationBaseRetryDelay ||
+		d.settings.maxRetryDelay != config.DefaultNotificationMaxRetryDelay ||
+		d.settings.jitter != config.DefaultNotificationJitter {
+		t.Fatalf("dispatcher defaults = %+v", d.settings)
+	}
+}
+
+func TestRunGracefulShutdownWaitsForInFlightDelivery(t *testing.T) {
+	st := &fakeStore{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(context.Context, Event) error {
+		close(started)
+		<-release
+		return nil
+	}}
+	d := newTestDispatcher(t, st, Options{
+		PollInterval:    5 * time.Millisecond,
+		RequestTimeout:  5 * time.Second,
+		ShutdownTimeout: 5 * time.Second,
+		MaxAttempts:     3,
+		BaseRetryDelay:  time.Second,
+		MaxRetryDelay:   time.Minute,
+		Jitter:          jitterPtr(0),
+	}, ch)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-started
+	cancel()
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop after in-flight delivery completed")
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 1 || len(rescheduled) != 0 || len(failed) != 0 {
+		t.Fatalf("delivered=%d rescheduled=%d failed=%d, want delivered only",
+			len(delivered), len(rescheduled), len(failed))
+	}
+}
+
+func TestRunShutdownTimeoutCancelsInFlightAndPreservesPending(t *testing.T) {
+	st := &fakeStore{}
+	started := make(chan struct{})
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	ch := &fakeChannel{id: "ops", sendFn: func(ctx context.Context, _ Event) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	d := newTestDispatcher(t, st, Options{
+		PollInterval:    5 * time.Millisecond,
+		RequestTimeout:  time.Hour,
+		ShutdownTimeout: 40 * time.Millisecond,
+		MaxAttempts:     3,
+		BaseRetryDelay:  time.Second,
+		MaxRetryDelay:   time.Minute,
+		Jitter:          jitterPtr(0),
+	}, ch)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-started
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run waited without bound during shutdown")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("shutdown took %s", elapsed)
+	}
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(failed) != 0 {
+		t.Fatalf("delivered=%d failed=%d, want no terminal completion", len(delivered), len(failed))
+	}
+	if len(rescheduled) != 1 {
+		t.Fatalf("rescheduled = %d, want pending delivery preserved for retry", len(rescheduled))
+	}
+	if rescheduled[0].Attempt != 1 {
+		t.Errorf("attempt = %d, want 1", rescheduled[0].Attempt)
+	}
+	if !rescheduled[0].Next.After(fixedNow) {
+		t.Errorf("next = %s, want after now", rescheduled[0].Next)
+	}
+}
+
+func TestRunHonorsCanceledContext(t *testing.T) {
+	st := &fakeStore{}
+	d := newTestDispatcher(t, st, Options{}, &fakeChannel{id: "ops"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if err := d.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Run took %s on an already canceled context", elapsed)
+	}
+	claims, _, _, _, _ := st.snapshot()
+	if len(claims) != 0 {
+		t.Fatalf("claims = %d, want 0", len(claims))
 	}
 }

@@ -18,19 +18,21 @@ import (
 
 // Options configures one generic webhook channel.
 //
-// AllowPrivateNetworks and AllowInsecure preserve the planned
-// allow_private_networks and allow_insecure configuration semantics: both are
-// off by default and must be explicitly enabled for self-hosted or explicitly
-// trusted endpoints. Neither option changes the TLS 1.2 minimum.
+// AllowPrivateNetworks, AllowPlaintext, and InsecureSkipVerify are independent
+// opt-ins. Plaintext HTTP requires AllowPlaintext; skipping TLS certificate
+// verification requires InsecureSkipVerify and never permits plaintext. None
+// of them changes the TLS 1.2 minimum.
 type Options struct {
 	ID      string
 	URL     string
 	Headers http.Header
 	// AllowPrivateNetworks maps to allow_private_networks.
 	AllowPrivateNetworks bool
-	// AllowInsecure maps to allow_insecure: plaintext HTTP and skipped TLS
-	// certificate verification.
-	AllowInsecure bool
+	// AllowPlaintext maps to allow_plaintext and permits http:// endpoints.
+	AllowPlaintext bool
+	// InsecureSkipVerify maps to insecure_skip_verify and disables TLS
+	// certificate verification for https:// endpoints.
+	InsecureSkipVerify bool
 	// Timeout is an optional hard cap. Zero relies on the dispatcher's context.
 	Timeout time.Duration
 	// RootCAs optionally replaces the system trust store.
@@ -42,8 +44,8 @@ type Options struct {
 // String renders the options without exposing the endpoint URL or header
 // values.
 func (o Options) String() string {
-	return fmt.Sprintf("webhook.Options(id=%q, url=[REDACTED], headers=%d, allow_private_networks=%t, allow_insecure=%t, timeout=%s)",
-		o.ID, len(o.Headers), o.AllowPrivateNetworks, o.AllowInsecure, o.Timeout)
+	return fmt.Sprintf("webhook.Options(id=%q, url=[REDACTED], headers=%d, allow_private_networks=%t, allow_plaintext=%t, insecure_skip_verify=%t, timeout=%s)",
+		o.ID, len(o.Headers), o.AllowPrivateNetworks, o.AllowPlaintext, o.InsecureSkipVerify, o.Timeout)
 }
 
 // GoString implements fmt.GoStringer for %#v formatting.
@@ -68,7 +70,7 @@ func New(opts Options) (*Webhook, error) {
 	if opts.Timeout < 0 {
 		return nil, errors.New("webhook: timeout must not be negative")
 	}
-	if err := httpsender.ValidateURL(opts.URL, opts.AllowInsecure); err != nil {
+	if err := httpsender.ValidateURL(opts.URL, opts.AllowPlaintext); err != nil {
 		return nil, fmt.Errorf("webhook: invalid URL: %w", err)
 	}
 	if err := httpsender.ValidateHeaders(opts.Headers); err != nil {
@@ -97,7 +99,8 @@ func New(opts Options) (*Webhook, error) {
 		sender, err = httpsender.New(httpsender.Options{
 			Timeout:              opts.Timeout,
 			AllowPrivateNetworks: opts.AllowPrivateNetworks,
-			AllowInsecure:        opts.AllowInsecure,
+			AllowPlaintext:       opts.AllowPlaintext,
+			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RootCAs:              opts.RootCAs,
 		})
 		if err != nil {

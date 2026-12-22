@@ -63,7 +63,8 @@ func TestNewValidatesConfiguration(t *testing.T) {
 		{name: "padded id", opts: Options{ID: " ops ", WebhookURL: valid.WebhookURL, Sender: valid.Sender}, wantErr: true},
 		{name: "empty URL", opts: Options{ID: "ops", Sender: valid.Sender}, wantErr: true},
 		{name: "plaintext blocked", opts: Options{ID: "ops", WebhookURL: "http://discord.com/hook", Sender: valid.Sender}, wantErr: true},
-		{name: "plaintext allowed", opts: Options{ID: "ops", WebhookURL: "http://discord.com/hook", AllowInsecure: true, Sender: valid.Sender}},
+		{name: "plaintext allowed", opts: Options{ID: "ops", WebhookURL: "http://discord.com/hook", AllowPlaintext: true, Sender: valid.Sender}},
+		{name: "insecure skip verify does not allow plaintext", opts: Options{ID: "ops", WebhookURL: "http://discord.com/hook", InsecureSkipVerify: true, Sender: valid.Sender}, wantErr: true},
 		{name: "credentials", opts: Options{ID: "ops", WebhookURL: "https://user:super-secret@discord.com/hook", Sender: valid.Sender}, wantErr: true},
 		{name: "negative timeout", opts: Options{ID: "ops", WebhookURL: valid.WebhookURL, Timeout: -time.Second, Sender: valid.Sender}, wantErr: true},
 		{name: "relative URL", opts: Options{ID: "ops", WebhookURL: "/api/webhooks/1/x", Sender: valid.Sender}, wantErr: true},
@@ -122,7 +123,7 @@ func TestSendPlainText(t *testing.T) {
 	d, err := New(Options{
 		ID:                   "ops",
 		WebhookURL:           server.URL + "/api/webhooks/123/secret-token",
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -175,7 +176,7 @@ func TestSendEmbed(t *testing.T) {
 		ID:                   "ops",
 		WebhookURL:           server.URL + "/hook",
 		Embeds:               true,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -233,7 +234,7 @@ func TestSendSuppressesMentions(t *testing.T) {
 	d, err := New(Options{
 		ID:                   "ops",
 		WebhookURL:           server.URL + "/hook",
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -303,7 +304,7 @@ func TestSendClassifiesHTTPStatus(t *testing.T) {
 			d, err := New(Options{
 				ID:                   "ops",
 				WebhookURL:           server.URL + "/api/webhooks/123/super-secret-token",
-				AllowInsecure:        true,
+				AllowPlaintext:       true,
 				AllowPrivateNetworks: true,
 			})
 			if err != nil {
@@ -349,7 +350,7 @@ func TestSendTimeoutIsTransient(t *testing.T) {
 	d, err := New(Options{
 		ID:                   "ops",
 		WebhookURL:           server.URL + "/hook",
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 		Timeout:              30 * time.Millisecond,
 	})
@@ -414,9 +415,9 @@ func TestSendBlocksInternalAddressByDefault(t *testing.T) {
 	defer server.Close()
 
 	d, err := New(Options{
-		ID:            "ops",
-		WebhookURL:    server.URL + "/hook",
-		AllowInsecure: true,
+		ID:             "ops",
+		WebhookURL:     server.URL + "/hook",
+		AllowPlaintext: true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -498,7 +499,7 @@ func TestSendTruncatesLongSummary(t *testing.T) {
 	d, err := New(Options{
 		ID:                   "ops",
 		WebhookURL:           server.URL + "/hook",
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {

@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -185,5 +188,163 @@ func TestParseLogLevel(t *testing.T) {
 		if !ok && err == nil {
 			t.Errorf("parseLogLevel(%q) succeeded, want error", raw)
 		}
+	}
+}
+
+func TestRunMonitorValidateNotificationsOffline(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	const (
+		urlSecret      = "URL_SENTINEL_CLI_42"
+		headerSecret   = "HEADER_SENTINEL_CLI_42"
+		discordSecret  = "DISCORD_SENTINEL_CLI_42"
+		tokenSecret    = "TOKEN_SENTINEL_CLI_42"
+		chatIDSecret   = "-1001234567890"
+		nonexistentDir = "validate-notifications.db"
+	)
+	stateFile := filepath.Join(t.TempDir(), nonexistentDir)
+	body := fmt.Sprintf(`state_file: %s
+monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+notifications:
+  dispatch:
+    poll_interval: 10ms
+  channels:
+    - id: hook
+      type: webhook
+      url: "%s/hook?token=%s"
+      headers:
+        Authorization: "Bearer %s"
+      allow_plaintext: true
+      allow_private_networks: true
+    - id: discord
+      type: discord
+      webhook_url: "%s/discord/%s"
+      allow_plaintext: true
+      allow_private_networks: true
+    - id: telegram-off
+      type: telegram
+      enabled: false
+      token: "123456:%s"
+      chat_id: "%s"
+      api_base: "%s"
+      allow_plaintext: true
+      allow_private_networks: true
+`, filepath.ToSlash(stateFile), server.URL, urlSecret, headerSecret,
+		server.URL, discordSecret, tokenSecret, chatIDSecret, server.URL)
+	path := writeMonitorFile(t, body)
+
+	var stdout, stderr bytes.Buffer
+	code := runMonitor([]string{"-config", path, "-validate"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "notifications valid: 3 channel(s), 2 enabled") {
+		t.Errorf("stdout = %q", out)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("validate made %d network requests", hits.Load())
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Errorf("validate created the database (err = %v)", err)
+	}
+	for _, secret := range []string{urlSecret, headerSecret, discordSecret, tokenSecret, chatIDSecret} {
+		if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Errorf("validate output leaked %q: stdout=%q stderr=%q",
+				secret, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestRunMonitorValidateRejectsInvalidNotificationsWithoutLeakingSecrets(t *testing.T) {
+	const secret = "INVALID_NOTIFY_SECRET_42"
+	tests := []struct {
+		name          string
+		notifications string
+		want          string
+	}{
+		{
+			name: "webhook plaintext without allow_plaintext",
+			notifications: fmt.Sprintf(`  channels:
+    - id: hook
+      type: webhook
+      url: "http://example.com/%s"`, secret),
+			want: "invalid URL",
+		},
+		{
+			name: "insecure_skip_verify never permits plaintext",
+			notifications: fmt.Sprintf(`  channels:
+    - id: hook
+      type: webhook
+      url: "http://example.com/%s"
+      insecure_skip_verify: true`, secret),
+			want: "invalid URL",
+		},
+		{
+			name: "telegram invalid token",
+			notifications: fmt.Sprintf(`  channels:
+    - id: tg
+      type: telegram
+      token: "123:BAD/%s"
+      chat_id: "42"`, secret),
+			want: "invalid character",
+		},
+		{
+			name: "invalid dispatch jitter",
+			notifications: `  dispatch:
+    jitter: 2
+  channels:
+    - id: hook
+      type: webhook
+      url: "https://example.com/hook"`,
+			want: "jitter",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stateFile := filepath.Join(t.TempDir(), "invalid-notify.db")
+			body := fmt.Sprintf(`state_file: %s
+monitors:
+  - id: api
+    url: https://example.com/health
+    interval: 30s
+    timeout: 5s
+notifications:
+%s
+`, filepath.ToSlash(stateFile), tt.notifications)
+			path := writeMonitorFile(t, body)
+
+			var stdout, stderr bytes.Buffer
+			code := runMonitor([]string{"-config", path, "-validate"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "pulsecheck monitor:") ||
+				!strings.Contains(stderr.String(), tt.want) {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.want)
+			}
+			for _, out := range []string{stdout.String(), stderr.String()} {
+				if strings.Contains(out, secret) {
+					t.Errorf("validate output leaked secret: %q", out)
+				}
+			}
+			if strings.Contains(stdout.String(), "configuration valid") {
+				t.Errorf("invalid notification config reported success: %q", stdout.String())
+			}
+			if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+				t.Errorf("validate created the database (err = %v)", err)
+			}
+		})
 	}
 }

@@ -58,7 +58,8 @@ func TestNewValidatesConfiguration(t *testing.T) {
 		{name: "username chat id", opts: Options{ID: "ops", Token: valid.Token, ChatID: "@channel", Sender: valid.Sender}},
 		{name: "numeric string", opts: Options{ID: "ops", Token: valid.Token, ChatID: "-1001234567890", Sender: valid.Sender}},
 		{name: "plaintext base blocked", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "http://api.telegram.org", Sender: valid.Sender}, wantErr: true},
-		{name: "plaintext base allowed", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "http://api.telegram.org", AllowInsecure: true, Sender: valid.Sender}},
+		{name: "plaintext base allowed", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "http://api.telegram.org", AllowPlaintext: true, Sender: valid.Sender}},
+		{name: "insecure skip verify does not allow plaintext base", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "http://api.telegram.org", InsecureSkipVerify: true, Sender: valid.Sender}, wantErr: true},
 		{name: "relative base", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "/api", Sender: valid.Sender}, wantErr: true},
 		{name: "query base", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, APIBase: "https://api.telegram.org?x=1", Sender: valid.Sender}, wantErr: true},
 		{name: "negative timeout", opts: Options{ID: "ops", Token: valid.Token, ChatID: 1, Timeout: -time.Second, Sender: valid.Sender}, wantErr: true},
@@ -118,6 +119,7 @@ func TestSendPlainText(t *testing.T) {
 		_ = json.Unmarshal(body, &payload)
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
 	}))
 	defer server.Close()
 
@@ -126,7 +128,7 @@ func TestSendPlainText(t *testing.T) {
 		Token:                "123456:ABC-DEF",
 		ChatID:               int64(-1001234567890),
 		APIBase:              server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -180,6 +182,7 @@ func TestSendUsernameChatID(t *testing.T) {
 		_ = json.Unmarshal(body, &payload)
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
 
@@ -188,7 +191,7 @@ func TestSendUsernameChatID(t *testing.T) {
 		Token:                "123:ABC",
 		ChatID:               "@my_channel",
 		APIBase:              server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 	})
 	if err != nil {
@@ -234,8 +237,11 @@ func TestSendClassifiesHTTPStatus(t *testing.T) {
 					w.Header().Set("Retry-After", tt.header)
 				}
 				w.WriteHeader(tt.status)
-				if tt.body != "" {
+				switch {
+				case tt.body != "":
 					_, _ = w.Write([]byte(tt.body))
+				case tt.status == http.StatusOK:
+					_, _ = w.Write([]byte(`{"ok":true}`))
 				}
 			}))
 			defer server.Close()
@@ -245,7 +251,7 @@ func TestSendClassifiesHTTPStatus(t *testing.T) {
 				Token:                "123:SUPER-SECRET-token",
 				ChatID:               42,
 				APIBase:              server.URL,
-				AllowInsecure:        true,
+				AllowPlaintext:       true,
 				AllowPrivateNetworks: true,
 			})
 			if err != nil {
@@ -293,7 +299,7 @@ func TestSendTimeoutIsTransient(t *testing.T) {
 		Token:                "123:ABC",
 		ChatID:               1,
 		APIBase:              server.URL,
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 		Timeout:              30 * time.Millisecond,
 	})
@@ -313,6 +319,7 @@ func TestSendTimeoutIsTransient(t *testing.T) {
 func TestSendTLSVerification(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
 
@@ -362,11 +369,11 @@ func TestSendBlocksInternalAddressByDefault(t *testing.T) {
 	defer server.Close()
 
 	tg, err := New(Options{
-		ID:            "ops",
-		Token:         "123:ABC",
-		ChatID:        1,
-		APIBase:       server.URL,
-		AllowInsecure: true,
+		ID:             "ops",
+		Token:          "123:ABC",
+		ChatID:         1,
+		APIBase:        server.URL,
+		AllowPlaintext: true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -451,7 +458,116 @@ func TestStringRedactsTokenAndChatID(t *testing.T) {
 	}
 }
 
-func TestNilReceiver(t *testing.T) {
+func TestSendTelegramEnvelopeClassification(t *testing.T) {
+	tests := []struct {
+		name          string
+		body          string
+		wantOK        bool
+		wantPermanent bool
+		wantAfter     time.Duration
+	}{
+		{name: "ok true", body: `{"ok":true,"result":{"message_id":1}}`, wantOK: true},
+		{name: "ok false bad request", body: `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`, wantPermanent: true},
+		{name: "ok false unauthorized", body: `{"ok":false,"error_code":401,"description":"Unauthorized"}`, wantPermanent: true},
+		{name: "ok false request timeout", body: `{"ok":false,"error_code":408}`},
+		{name: "ok false too early", body: `{"ok":false,"error_code":425}`},
+		{name: "ok false rate limited with hint", body: `{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`, wantAfter: 7 * time.Second},
+		{name: "ok false rate limited capped", body: `{"ok":false,"error_code":429,"parameters":{"retry_after":999999999}}`, wantAfter: httpsender.MaxRetryAfter},
+		{name: "ok false server error", body: `{"ok":false,"error_code":500}`},
+		{name: "ok false not implemented", body: `{"ok":false,"error_code":501}`, wantPermanent: true},
+		{name: "ok false version unsupported", body: `{"ok":false,"error_code":505}`, wantPermanent: true},
+		{name: "ok false without error code", body: `{"ok":false}`},
+		{name: "missing ok", body: `{"result":{}}`},
+		{name: "empty body", body: ``},
+		{name: "malformed JSON", body: `{"ok":`},
+		{name: "trailing data", body: `{"ok":true}{"ok":false}`},
+		{name: "redacts description", body: `{"ok":false,"error_code":400,"description":"SUPER-SECRET-description"}`, wantPermanent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if tt.body != "" {
+					_, _ = w.Write([]byte(tt.body))
+				}
+			}))
+			defer server.Close()
+
+			tg, err := New(Options{
+				ID:                   "ops",
+				Token:                "123:SUPER-SECRET-token",
+				ChatID:               987654321,
+				APIBase:              server.URL,
+				AllowPlaintext:       true,
+				AllowPrivateNetworks: true,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			err = tg.Send(context.Background(), openedEvent())
+			if tt.wantOK {
+				if err != nil {
+					t.Fatalf("Send: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("application failure was accepted")
+			}
+			var deliveryErr *notify.DeliveryError
+			if !errors.As(err, &deliveryErr) {
+				t.Fatalf("error = %v, want *notify.DeliveryError", err)
+			}
+			if deliveryErr.IsPermanent() != tt.wantPermanent {
+				t.Fatalf("permanent = %t, want %t", deliveryErr.IsPermanent(), tt.wantPermanent)
+			}
+			if deliveryErr.RetryAfterDuration() != tt.wantAfter {
+				t.Fatalf("retry after = %s, want %s", deliveryErr.RetryAfterDuration(), tt.wantAfter)
+			}
+			for _, secret := range []string{"SUPER-SECRET", "987654321", tt.body} {
+				if secret != "" && strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSendReadsSuccessBodyAndRejectsOversizedEnvelope(t *testing.T) {
+	fake := &fakeSender{}
+	tg, err := New(Options{ID: "ops", Token: "123:ABC", ChatID: 1, Sender: fake})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	fake.resp = &httpsender.Response{StatusCode: http.StatusOK, Body: []byte(`{"ok":true}`)}
+	if err := tg.Send(context.Background(), openedEvent()); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if !fake.lastReq.ReadSuccessBody {
+		t.Fatal("Telegram did not opt into reading the 2xx response body")
+	}
+
+	fake.resp = &httpsender.Response{
+		StatusCode: http.StatusOK,
+		Body:       []byte(strings.Repeat(" ", httpsender.MaxResponseBodyBytes+1)),
+	}
+	err = tg.Send(context.Background(), openedEvent())
+	var deliveryErr *notify.DeliveryError
+	if err == nil || !errors.As(err, &deliveryErr) || deliveryErr.IsPermanent() {
+		t.Fatalf("oversized envelope = %v, want transient delivery error", err)
+	}
+
+	// A valid envelope followed by data beyond the bound is still oversized:
+	// truncation must be detected rather than hidden by a valid JSON prefix.
+	fake.resp = &httpsender.Response{StatusCode: http.StatusOK, Body: []byte(`{"ok":true}`), BodyTruncated: true}
+	err = tg.Send(context.Background(), openedEvent())
+	if err == nil || !errors.As(err, &deliveryErr) || deliveryErr.IsPermanent() {
+		t.Fatalf("truncated envelope = %v, want transient delivery error", err)
+	}
+}
+
+func TestSendNilReceiver(t *testing.T) {
 	var tg *Telegram
 	if tg.ID() != "" {
 		t.Fatalf("nil ID = %q", tg.ID())
@@ -490,15 +606,17 @@ func TestRateLimitHint(t *testing.T) {
 }
 
 type fakeSender struct {
-	mu    sync.Mutex
-	calls int
-	resp  *httpsender.Response
-	err   error
+	mu      sync.Mutex
+	calls   int
+	lastReq httpsender.Request
+	resp    *httpsender.Response
+	err     error
 }
 
-func (f *fakeSender) Do(_ context.Context, _ httpsender.Request) (*httpsender.Response, error) {
+func (f *fakeSender) Do(_ context.Context, req httpsender.Request) (*httpsender.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.lastReq = req
 	return f.resp, f.err
 }

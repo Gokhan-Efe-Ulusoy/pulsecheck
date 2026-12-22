@@ -40,8 +40,12 @@ type Options struct {
 	APIBase string
 	// AllowPrivateNetworks lifts the default block on internal destinations.
 	AllowPrivateNetworks bool
-	// AllowInsecure permits plaintext HTTP and skips certificate verification.
-	AllowInsecure bool
+	// AllowPlaintext permits a plaintext http:// API base. It never disables
+	// TLS certificate verification, which requires InsecureSkipVerify.
+	AllowPlaintext bool
+	// InsecureSkipVerify disables TLS certificate verification for https://
+	// API bases. It never permits plaintext HTTP. TLS 1.2 remains the minimum.
+	InsecureSkipVerify bool
 	// Timeout is an optional hard cap. Zero relies on the dispatcher's context.
 	Timeout time.Duration
 	// RootCAs optionally replaces the system trust store.
@@ -52,8 +56,8 @@ type Options struct {
 
 // String renders the options without exposing the bot token or chat ID.
 func (o Options) String() string {
-	return fmt.Sprintf("telegram.Options(id=%q, token=[REDACTED], chat_id=[REDACTED], allow_private_networks=%t, allow_insecure=%t, timeout=%s)",
-		o.ID, o.AllowPrivateNetworks, o.AllowInsecure, o.Timeout)
+	return fmt.Sprintf("telegram.Options(id=%q, token=[REDACTED], chat_id=[REDACTED], allow_private_networks=%t, allow_plaintext=%t, insecure_skip_verify=%t, timeout=%s)",
+		o.ID, o.AllowPrivateNetworks, o.AllowPlaintext, o.InsecureSkipVerify, o.Timeout)
 }
 
 // GoString implements fmt.GoStringer for %#v formatting.
@@ -92,7 +96,7 @@ func New(opts Options) (*Telegram, error) {
 		base = defaultAPIBase
 	}
 	base = strings.TrimRight(base, "/")
-	if err := httpsender.ValidateURL(base, opts.AllowInsecure); err != nil {
+	if err := httpsender.ValidateURL(base, opts.AllowPlaintext); err != nil {
 		return nil, fmt.Errorf("telegram: invalid API base: %w", err)
 	}
 	// The API base is a prefix, not an endpoint: a query or fragment would
@@ -106,7 +110,8 @@ func New(opts Options) (*Telegram, error) {
 		sender, err = httpsender.New(httpsender.Options{
 			Timeout:              opts.Timeout,
 			AllowPrivateNetworks: opts.AllowPrivateNetworks,
-			AllowInsecure:        opts.AllowInsecure,
+			AllowPlaintext:       opts.AllowPlaintext,
+			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RootCAs:              opts.RootCAs,
 		})
 		if err != nil {
@@ -165,10 +170,11 @@ func (t *Telegram) Send(ctx context.Context, event notify.Event) error {
 	}
 
 	resp, err := t.sender.Do(ctx, httpsender.Request{
-		Method: http.MethodPost,
-		URL:    t.url,
-		Header: http.Header{"Content-Type": {"application/json"}},
-		Body:   body,
+		Method:          http.MethodPost,
+		URL:             t.url,
+		Header:          http.Header{"Content-Type": {"application/json"}},
+		Body:            body,
+		ReadSuccessBody: true,
 	})
 	if err != nil {
 		return classify(err)
@@ -179,7 +185,83 @@ func (t *Telegram) Send(ctx context.Context, event notify.Event) error {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return notify.Permanent(fmt.Errorf("telegram: unexpected HTTP status %d", resp.StatusCode))
 	}
-	return nil
+	if resp.BodyTruncated {
+		return notify.Transient(errors.New("telegram: response body is missing or too large"))
+	}
+	return checkAPIResponse(resp.Body)
+}
+
+// telegramResponse is the bounded subset of Telegram's Bot API envelope that
+// decides success and retry classification. The free-form description is
+// deliberately ignored so untrusted response text can never reach errors or
+// logs.
+type telegramResponse struct {
+	OK         bool `json:"ok"`
+	ErrorCode  int  `json:"error_code"`
+	Parameters *struct {
+		RetryAfter *int64 `json:"retry_after"`
+	} `json:"parameters"`
+}
+
+// checkAPIResponse treats a 2xx response as success only when Telegram's JSON
+// envelope reports ok:true. A missing, oversized, or malformed envelope is
+// retryable; an explicit ok:false error is classified from error_code and the
+// structured retry_after hint, never from response text.
+func checkAPIResponse(body []byte) error {
+	if len(body) == 0 || len(body) > httpsender.MaxResponseBodyBytes {
+		return notify.Transient(errors.New("telegram: response body is missing or too large"))
+	}
+	var payload telegramResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return notify.Transient(errors.New("telegram: response is not a valid Telegram API response"))
+	}
+	if payload.OK {
+		return nil
+	}
+	err := errors.New("telegram: Telegram API rejected the message")
+	if payload.ErrorCode > 0 {
+		err = fmt.Errorf("telegram: Telegram API error code %d", payload.ErrorCode)
+	}
+	if apiErrorPermanent(payload.ErrorCode) {
+		return notify.Permanent(err)
+	}
+	if hint := parametersRetryAfter(payload); hint > 0 {
+		return notify.WithRetryAfter(err, hint)
+	}
+	return notify.Transient(err)
+}
+
+func apiErrorPermanent(code int) bool {
+	switch {
+	case code == http.StatusRequestTimeout,
+		code == http.StatusTooEarly,
+		code == http.StatusTooManyRequests:
+		return false
+	case code >= 500 && code <= 599 &&
+		code != http.StatusNotImplemented &&
+		code != http.StatusHTTPVersionNotSupported:
+		return false
+	case code >= 400 && code <= 499:
+		return true
+	case code == http.StatusNotImplemented, code == http.StatusHTTPVersionNotSupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func parametersRetryAfter(payload telegramResponse) time.Duration {
+	if payload.Parameters == nil || payload.Parameters.RetryAfter == nil {
+		return 0
+	}
+	seconds := *payload.Parameters.RetryAfter
+	if seconds <= 0 {
+		return 0
+	}
+	if maxSeconds := int64(httpsender.MaxRetryAfter / time.Second); seconds > maxSeconds {
+		return httpsender.MaxRetryAfter
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 type message struct {

@@ -142,7 +142,9 @@ cp pulsecheck.example.yaml pulsecheck.yaml
 
 `monitor` validates the file, reconciles it with `state_file` (SQLite), checks
 every endpoint immediately, and then repeats each check at its interval. The
-first Ctrl+C stops gracefully; a second one force-quits.
+first Ctrl+C stops gracefully; a second one force-quits. Incident notifications
+are optional: add a `notifications` section to deliver opened/resolved incidents
+to webhook, Discord, and Telegram channels.
 
 ## Configuration
 
@@ -323,7 +325,112 @@ opens when a monitor transitions to DOWN and resolves on DOWN to UP.
 Keep `state_file` on a local disk, and run only one monitor process per state
 file. Check results can be pruned; monitor rows and incident history are kept.
 
-### Application-aware checks
+#### Incident notifications
+
+An optional `notifications` section delivers incident transitions to
+webhook, Discord, and Telegram channels. Deleting the section disables
+notifications completely; the dispatcher is not started, no notification rows
+are written, and no notification tables are pruned. See
+[`pulsecheck.example.yaml`](pulsecheck.example.yaml) for a complete annotated
+example.
+
+```yaml
+notifications:
+  dispatch:                     # every field is optional; defaults shown
+    batch_size: 20
+    concurrency: 4
+    poll_interval: 5s
+    request_timeout: 10s
+    shutdown_timeout: 15s
+    max_attempts: 8
+    base_retry_delay: 30s
+    max_retry_delay: 1h
+    jitter: 0.2
+  channels:
+    - id: ops-webhook
+      type: webhook
+      url: env:PULSECHECK_WEBHOOK_URL
+      headers:
+        Authorization: env:PULSECHECK_WEBHOOK_AUTH
+    - id: ops-discord
+      type: discord
+      webhook_url: env:PULSECHECK_DISCORD_WEBHOOK
+      embeds: false
+    - id: ops-telegram
+      type: telegram
+      token: env:PULSECHECK_TELEGRAM_TOKEN
+      chat_id: env:PULSECHECK_TELEGRAM_CHAT_ID
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `notifications.channels` | *(required when the section is present)* | 1–32 delivery channels; IDs are unique, at most 128 characters, and match `[A-Za-z0-9][A-Za-z0-9._-]*` |
+| `channels[].id` | *(required)* | Stable channel identity stored with queued deliveries |
+| `channels[].type` | *(required)* | `webhook`, `discord`, or `telegram` |
+| `channels[].enabled` | `true` | Set to `false` to pause new delivery while preserving queued deliveries |
+| `channels[].timeout` | dispatcher request timeout | Optional per-request timeout (not negative) |
+| `channels[].allow_private_networks` | `false` | Permit loopback, private, link-local, and other internal addresses for trusted self-hosted endpoints |
+| `channels[].allow_plaintext` | `false` | Permit `http://` endpoints; never affects TLS certificate verification |
+| `channels[].insecure_skip_verify` | `false` | Skip TLS certificate verification for `https://` endpoints; never permits plaintext HTTP and keeps TLS 1.2 as the minimum |
+| `channels[].url` | *(required for webhook)* | Generic webhook endpoint; receives a `POST` with the JSON event payload |
+| `channels[].headers` | *(none)* | At most 32 generic-webhook request headers; values are sensitive and may use `env:NAME` |
+| `channels[].webhook_url` | *(required for discord)* | Discord incoming webhook URL |
+| `channels[].embeds` | `false` | Send Discord embeds instead of plain text; mentions are always suppressed |
+| `channels[].token` | *(required for telegram)* | Telegram bot token; may use `env:NAME` |
+| `channels[].chat_id` | *(required for telegram)* | Telegram numeric ID, negative group/channel ID, or `@channel` username; may use `env:NAME` |
+| `channels[].api_base` | `https://api.telegram.org` | Optional Telegram Bot API base URL |
+| `notifications.dispatch.batch_size` | `20` | Maximum deliveries claimed per poll |
+| `notifications.dispatch.concurrency` | `4` | Maximum concurrent sends |
+| `notifications.dispatch.poll_interval` | `5s` | Delay between outbox polls |
+| `notifications.dispatch.request_timeout` | `10s` | Per-attempt send timeout |
+| `notifications.dispatch.shutdown_timeout` | `15s` | Maximum time to wait for in-flight sends after cancellation |
+| `notifications.dispatch.max_attempts` | `8` | Attempts before a transient failure becomes `FAILED` |
+| `notifications.dispatch.base_retry_delay` | `30s` | Base exponential retry delay |
+| `notifications.dispatch.max_retry_delay` | `1h` | Cap on both exponential and `Retry-After` delays |
+| `notifications.dispatch.jitter` | `0.2` | Fraction in `[0, 1]` applied symmetrically around each backoff delay; `0` is deterministic |
+
+**Delivery semantics.** When the section is present, an incident opened or
+resolved event is written to a transactional outbox in the same SQLite
+transaction as the check result and incident update, then delivered to every
+enabled channel. The dispatcher starts before the scheduler and stays available
+while the scheduler drains during shutdown. Delivery is **at-least-once**: a
+retry or restart can resend a message, so consumers should deduplicate using
+the event ID in the payload. There is no exactly-once guarantee. Only enabled
+channels receive new deliveries. A configured `enabled: false` channel receives
+no new rows and keeps its queued deliveries pending; a channel removed from the
+configuration has its queued deliveries marked `FAILED` with a safe reason.
+This reconciliation runs at startup after the monitor configuration is synced
+and before the scheduler starts. The global `retention_days` also prunes
+notification events whose deliveries are all terminal; events with any pending
+delivery are kept, and incidents themselves are never pruned. Restart the
+process to apply configuration changes; there is no hot reload.
+
+**Payloads.** Generic webhooks receive `POST` requests with a versioned JSON
+payload containing the event ID, event type (`incident.opened` or
+`incident.resolved`), occurrence time, monitor ID and name, incident ID,
+previous and current status, and a summary. The opened summary carries the
+failure cause; the resolved summary is empty. Discord receives an embed or
+plain-text message, and Telegram sends plain text. Telegram treats a `2xx`
+response as success only when its bounded JSON envelope reports `ok: true`;
+malformed, trailing, or oversized envelopes are retried, and explicit API
+errors are classified from the structured error code and `retry_after` without
+exposing the description, bot token, or chat ID.
+
+**Transport hardening.** Notification endpoints are dialed through a hardened
+HTTP sender that ignores proxy environment variables, refuses redirects,
+enforces TLS 1.2 or newer, rejects URL userinfo, and refuses private,
+loopback, link-local, and other internal addresses at dial time unless
+`allow_private_networks` is set. `allow_plaintext` and `insecure_skip_verify`
+are independent opt-ins: neither implies the other. Because channel validation
+is offline, `-validate` rejects invalid URLs, unsupported schemes, malformed
+headers, invalid Telegram tokens, and inconsistent settings without opening a
+network connection or creating the state file.
+
+**Secrets.** Channel URLs, webhook URLs, headers, bot tokens, and chat IDs are
+treated as secrets. They may use `env:NAME` and are redacted from logs, error
+messages, delivery failure reasons, and `-validate` output.
+
+#### Application-aware checks
 
 The optional `checks` block asserts application-level behavior after a
 successful transport:
@@ -770,7 +877,7 @@ Documentation lives in `docs/` (see `docs/architecture.md`).
   resolved from environment variables with `env:NAME`. URL userinfo is rejected.
   Secrets are never persisted, logged, or printed in diagnostics.
 - **Single instance per state file** — the monitor assumes it owns its SQLite database; run one process per state file on local disk
-- **No notifications yet** — incidents are persisted and logged, but no webhook, Telegram, or Discord alerts are sent
+- **Notification delivery is at-least-once** — webhook, Discord, and Telegram channels are supported through the optional `notifications` section, but retries and restarts can resend a message, so consumers must deduplicate on the event ID. There is no exactly-once delivery, per-monitor routing, or hot reload; notification configuration changes require a restart
 - **Redirect limit** — at most 10 redirects are followed. Cross-host redirects and HTTPS-to-HTTP downgrades are refused while credentials, custom headers (including a custom `User-Agent`), cookies, or a request body are present. Allowed cross-host redirects drop the `Referer` header so the original URL and query string are not disclosed
 - **Bounded body read** — at most 1 KiB of each response body is drained when no body assertion is configured, 64 KiB is inspected for `body_contains`, and at most 1 MiB is buffered for JSON assertions. One extra byte detects truncation; matches beyond the text prefix are not found and the diagnostic says so. Latency is sampled before the body read, so the caps never inflate a single measurement
 - **Request limits** — request bodies are limited to 64 KiB and custom request
@@ -821,8 +928,8 @@ Pre-release tags (e.g., `v1.0.0-rc.1`) create pre-release GitHub Releases.
 - [x] Application-aware status, header, and body checks
 - [x] Custom HTTP methods, request headers, bodies, and Basic/Bearer authentication
 - [x] Deterministic JSON assertions with a bounded JSON path subset
+- [x] Webhook/Telegram/Discord notifications
 - [ ] Per-endpoint latency trend graphs
-- [ ] Webhook/Telegram/Discord notifications
 - [ ] TLS certificate expiration checking
 - [ ] HTML dashboard
 - [ ] WebSocket endpoint support

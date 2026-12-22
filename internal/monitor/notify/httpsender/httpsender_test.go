@@ -264,7 +264,7 @@ func TestDoBlocksInternalAddressesByDefault(t *testing.T) {
 	}))
 	defer server.Close()
 
-	blocked := newSender(t, Options{AllowInsecure: true})
+	blocked := newSender(t, Options{AllowPlaintext: true})
 	_, blockedErr := do(t, blocked, server.URL, nil, []byte(`{}`))
 	if !errors.Is(blockedErr, ErrBlockedAddress) {
 		t.Fatalf("loopback error = %v, want blocked address", blockedErr)
@@ -286,7 +286,7 @@ func TestDoBlocksInternalAddressesByDefault(t *testing.T) {
 		t.Fatalf("localhost request reached the server %d times", hits.Load())
 	}
 
-	allowed := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	allowed := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	resp, err := do(t, allowed, server.URL, nil, []byte(`{}`))
 	if err != nil {
 		t.Fatalf("allow_private_networks request: %v", err)
@@ -309,7 +309,7 @@ func TestDoRequiresHTTPSByDefault(t *testing.T) {
 		t.Fatalf("plaintext error is not permanent: %v", err)
 	}
 
-	insecure := newSender(t, Options{AllowInsecure: true, Timeout: time.Second})
+	insecure := newSender(t, Options{AllowPlaintext: true, Timeout: time.Second})
 	_, err = do(t, insecure, "http://127.0.0.1:1/hook", nil, nil)
 	if !errors.Is(err, ErrBlockedAddress) {
 		t.Fatalf("insecure private error = %v, want blocked address", err)
@@ -349,6 +349,86 @@ func TestDoHTTPSVerifiesCertificatesAndUsesTLS12(t *testing.T) {
 	}
 }
 
+func TestDoTransportFlagsAreIndependent(t *testing.T) {
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer tlsServer.Close()
+	plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer plainServer.Close()
+
+	// allow_plaintext never disables TLS certificate verification.
+	plaintextOnly := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
+	if _, err := do(t, plaintextOnly, tlsServer.URL, nil, []byte(`{}`)); !errors.Is(err, ErrTLSVerification) {
+		t.Fatalf("allow_plaintext untrusted TLS error = %v, want TLS verification", err)
+	}
+	if resp, err := do(t, plaintextOnly, plainServer.URL, nil, []byte(`{}`)); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("allow_plaintext HTTP request = %+v, %v", resp, err)
+	}
+
+	// insecure_skip_verify never permits plaintext HTTP.
+	skipVerifyOnly := newSender(t, Options{InsecureSkipVerify: true, AllowPrivateNetworks: true})
+	if _, err := do(t, skipVerifyOnly, plainServer.URL, nil, []byte(`{}`)); !errors.Is(err, ErrUnsupportedScheme) {
+		t.Fatalf("insecure_skip_verify HTTP error = %v, want unsupported scheme", err)
+	}
+	if resp, err := do(t, skipVerifyOnly, tlsServer.URL, nil, []byte(`{}`)); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("insecure_skip_verify TLS request = %+v, %v", resp, err)
+	}
+}
+
+func TestDoSuccessBodyIsOptInAndBounded(t *testing.T) {
+	small := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer small.Close()
+
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := sender.Do(ctx, Request{URL: small.URL, Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Do without ReadSuccessBody: %v", err)
+	}
+	if len(resp.Body) != 0 {
+		t.Fatalf("success body = %q, want empty when not opted in", resp.Body)
+	}
+
+	resp, err = sender.Do(ctx, Request{URL: small.URL, Body: []byte(`{}`), ReadSuccessBody: true})
+	if err != nil {
+		t.Fatalf("Do with ReadSuccessBody: %v", err)
+	}
+	if string(resp.Body) != `{"ok":true}` {
+		t.Fatalf("success body = %q, want the JSON envelope", resp.Body)
+	}
+
+	large := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(append(bytes.Repeat([]byte("a"), MaxResponseBodyBytes*2), []byte("secret-tail")...))
+	}))
+	defer large.Close()
+
+	resp, err = sender.Do(ctx, Request{URL: large.URL, Body: []byte(`{}`), ReadSuccessBody: true})
+	if err != nil {
+		t.Fatalf("Do large success body: %v", err)
+	}
+	if len(resp.Body) != MaxResponseBodyBytes {
+		t.Fatalf("success body length = %d, want %d", len(resp.Body), MaxResponseBodyBytes)
+	}
+	if !resp.BodyTruncated {
+		t.Fatal("oversized success body was not marked truncated")
+	}
+	if strings.Contains(string(resp.Body), "secret-tail") {
+		t.Fatal("success body was not bounded")
+	}
+	if resp, err = sender.Do(ctx, Request{URL: small.URL, Body: []byte(`{}`), ReadSuccessBody: true}); err != nil || resp.BodyTruncated {
+		t.Fatalf("small success body truncated = %t, err = %v", resp != nil && resp.BodyTruncated, err)
+	}
+}
+
 func TestDoRejectsRedirects(t *testing.T) {
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -362,7 +442,7 @@ func TestDoRejectsRedirects(t *testing.T) {
 	}))
 	defer redirect.Close()
 
-	sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	_, err := do(t, sender, redirect.URL, nil, []byte(`{}`))
 	if !errors.Is(err, ErrRedirectNotFollowed) {
 		t.Fatalf("redirect error = %v, want redirect-not-followed", err)
@@ -403,7 +483,7 @@ func TestDoTimeout(t *testing.T) {
 	defer server.Close()
 
 	sender := newSender(t, Options{
-		AllowInsecure:        true,
+		AllowPlaintext:       true,
 		AllowPrivateNetworks: true,
 		Timeout:              30 * time.Millisecond,
 	})
@@ -434,7 +514,7 @@ func TestDoContextCancellation(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
@@ -504,7 +584,7 @@ func TestDoClassifiesHTTPStatus(t *testing.T) {
 			}))
 			defer server.Close()
 
-			sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+			sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 			resp, err := do(t, sender, server.URL+"/hook/super-secret-token", nil, []byte(`{}`))
 			if tt.status >= 200 && tt.status <= 299 {
 				if err != nil {
@@ -557,7 +637,7 @@ func TestDoBoundsResponseBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	resp, err := do(t, sender, server.URL, nil, []byte(`{}`))
 	if err == nil {
 		t.Fatal("500 accepted")
@@ -653,7 +733,7 @@ func TestDoIgnoresEnvironmentProxy(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", proxy.URL)
 	t.Setenv("NO_PROXY", "")
 
-	sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	resp, err := do(t, sender, target.URL, nil, []byte(`{}`))
 	if err != nil {
 		t.Fatalf("request: %v", err)
@@ -676,7 +756,7 @@ func TestDoConnectionRefused(t *testing.T) {
 	url := server.URL
 	server.Close()
 
-	sender := newSender(t, Options{AllowInsecure: true, AllowPrivateNetworks: true})
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
 	_, err := do(t, sender, url, nil, []byte(`{}`))
 	if !errors.Is(err, ErrConnect) {
 		t.Fatalf("connection refused error = %v, want connection error", err)
