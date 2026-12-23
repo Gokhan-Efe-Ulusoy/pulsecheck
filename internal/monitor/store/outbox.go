@@ -390,6 +390,35 @@ func (s *Store) RenewLease(
 	return rowsAffectedOne(res)
 }
 
+// ReleaseDelivery releases an unstarted claim without consuming an attempt.
+// The row stays PENDING and becomes due immediately, so a later dispatcher
+// run can claim it again; attempts and last_error are left untouched. Stale
+// owners cannot release a claim that now belongs to another worker.
+func (s *Store) ReleaseDelivery(
+	ctx context.Context,
+	eventID int64,
+	channelID, owner string,
+	now time.Time,
+) (bool, error) {
+	if err := validateDeliveryKey(eventID, channelID, owner); err != nil {
+		return false, err
+	}
+	if now.IsZero() {
+		return false, errors.New("store: delivery release time is required")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE notification_deliveries
+		SET next_attempt_at = ?, updated_at = ?,
+		    lease_owner = NULL, lease_expires_at = NULL
+		WHERE event_id = ? AND channel_id = ? AND lease_owner = ? AND status = 'PENDING'`,
+		now.UnixMilli(), now.UnixMilli(), eventID, channelID, owner,
+	)
+	if err != nil {
+		return false, fmt.Errorf("store: release delivery claim: %w", err)
+	}
+	return rowsAffectedOne(res)
+}
+
 // MarkDelivered records a successful delivery. It fails when owner no longer
 // holds the lease, so a stale worker cannot overwrite newer state.
 func (s *Store) MarkDelivered(

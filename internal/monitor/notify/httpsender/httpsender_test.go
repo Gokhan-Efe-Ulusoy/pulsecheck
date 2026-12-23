@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -628,6 +629,162 @@ func TestDoClassifiesHTTPStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestDoReadFailureIsTransientAndRedacted(t *testing.T) {
+	tests := []struct {
+		name      string
+		readErr   error
+		wantErr   error
+		wantCause error
+	}{
+		{
+			name:      "canceled",
+			readErr:   fmt.Errorf("read https://secret.example/hook/token: %w", context.Canceled),
+			wantErr:   ErrCanceled,
+			wantCause: context.Canceled,
+		},
+		{
+			name:      "deadline",
+			readErr:   fmt.Errorf("read https://secret.example/hook/token: %w", context.DeadlineExceeded),
+			wantErr:   ErrTimeout,
+			wantCause: context.DeadlineExceeded,
+		},
+		{
+			name:    "generic read failure",
+			readErr: errors.New("read https://secret.example/hook/token: response-body-secret"),
+			wantErr: ErrTransport,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
+			sender.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: &partialErrorBody{
+						prefix: []byte(`{"ok":true}`),
+						err:    tt.readErr,
+					},
+				}, nil
+			})
+
+			resp, err := sender.Do(context.Background(), Request{
+				URL:             "https://example.com/hook/super-secret-token",
+				Body:            []byte(`{}`),
+				ReadSuccessBody: true,
+			})
+			if err == nil {
+				t.Fatalf("incomplete success body accepted: %+v", resp)
+			}
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil on read failure", resp)
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantCause != nil && !errors.Is(err, tt.wantCause) {
+				t.Fatalf("error = %v, want cause %v", err, tt.wantCause)
+			}
+			if IsPermanent(err) {
+				t.Fatalf("read failure marked permanent: %v", err)
+			}
+			for _, secret := range []string{"secret.example", "super-secret-token", "response-body-secret", `{"ok":true}`} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDoRejectsIncompleteSuccessBodyFromRealServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		// Declare a longer body than is sent, then close mid-body. The HTTP
+		// client reports unexpected EOF when the response body is read.
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":true}")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	sender := newSender(t, Options{AllowPlaintext: true, AllowPrivateNetworks: true})
+	resp, err := sender.Do(context.Background(), Request{
+		URL:             server.URL + "/hook",
+		Body:            []byte(`{}`),
+		ReadSuccessBody: true,
+	})
+	if err == nil {
+		t.Fatalf("incomplete 2xx response accepted: %+v", resp)
+	}
+	if resp != nil {
+		t.Fatalf("response = %+v, want nil on incomplete body", resp)
+	}
+	if !errors.Is(err, ErrTransport) {
+		t.Fatalf("error = %v, want transport classification", err)
+	}
+	if IsPermanent(err) {
+		t.Fatalf("incomplete body marked permanent: %v", err)
+	}
+	for _, secret := range []string{`{"ok":true}`, server.URL} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked %q: %v", secret, err)
+		}
+	}
+}
+
+func TestReadBoundedDistinguishesEOFAndFailure(t *testing.T) {
+	body, truncated, err := readBounded(strings.NewReader("short"), 10)
+	if err != nil || truncated || string(body) != "short" {
+		t.Fatalf("normal EOF read = %q, %t, %v", body, truncated, err)
+	}
+
+	body, truncated, err = readBounded(strings.NewReader("0123456789"), 3)
+	if err != nil || !truncated || string(body) != "012" {
+		t.Fatalf("bounded read = %q, %t, %v", body, truncated, err)
+	}
+
+	readErr := errors.New("mid-read failure")
+	body, truncated, err = readBounded(io.MultiReader(strings.NewReader("par"), errorReader{err: readErr}), 10)
+	if !errors.Is(err, readErr) || truncated || string(body) != "par" {
+		t.Fatalf("failing read = %q, %t, %v; want partial data and error", body, truncated, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type partialErrorBody struct {
+	prefix []byte
+	err    error
+	sent   bool
+}
+
+func (b *partialErrorBody) Read(p []byte) (int, error) {
+	if !b.sent && len(b.prefix) > 0 {
+		b.sent = true
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *partialErrorBody) Close() error { return nil }
+
+type errorReader struct{ err error }
+
+func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
 
 func TestDoBoundsResponseBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

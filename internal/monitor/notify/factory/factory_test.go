@@ -366,6 +366,56 @@ func TestBuildAllAdaptersDeliver(t *testing.T) {
 	}
 }
 
+func TestBuildWebhookCanonicalizesConfiguredHeadersEndToEnd(t *testing.T) {
+	received := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	cfg := validNotifications(config.NotificationChannel{
+		ID:                   "hook",
+		Type:                 config.NotificationChannelWebhook,
+		Enabled:              true,
+		URL:                  config.Secret(server.URL + "/hook"),
+		AllowPlaintext:       true,
+		AllowPrivateNetworks: true,
+		Headers: []config.NotificationHeader{
+			{Name: "content-type", Value: config.Secret("application/json; charset=utf-8")},
+			{Name: "User-Agent", Value: config.Secret("PulseCheck-Test-Agent")},
+			{Name: "x-api-key", Value: config.Secret("header-secret")},
+		},
+	})
+	result, err := Build(cfg)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(result.Channels) != 1 {
+		t.Fatalf("Channels = %d, want 1", len(result.Channels))
+	}
+	if err := result.Channels[0].Send(context.Background(), openedEvent()); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var headers http.Header
+	select {
+	case headers = <-received:
+	case <-time.After(2 * time.Second):
+		t.Fatal("webhook request was not received")
+	}
+	want := map[string]string{
+		"Content-Type": "application/json; charset=utf-8",
+		"User-Agent":   "PulseCheck-Test-Agent",
+		"X-Api-Key":    "header-secret",
+	}
+	for name, value := range want {
+		if got := headers.Values(name); len(got) != 1 || got[0] != value {
+			t.Errorf("header %q = %v, want single value %q", name, got, value)
+		}
+	}
+}
+
 func TestBuildAppliesTransportFlagsPerChannel(t *testing.T) {
 	var blockedHits, allowedHits atomic.Int32
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

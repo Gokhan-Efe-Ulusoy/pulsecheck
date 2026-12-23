@@ -583,6 +583,50 @@ func TestRenewLeaseOwnership(t *testing.T) {
 	}
 }
 
+func TestReleaseDeliveryClearsLeaseWithoutConsumingAttempt(t *testing.T) {
+	s := openClean(t)
+	syncOne(t, s, "api", testNow)
+	at := testNow.Add(time.Minute)
+	openIncidentWithNotification(t, s, "api", []string{"a", "b"}, at)
+
+	claimed, err := s.ClaimDeliveries(context.Background(), at, 10, time.Minute, []string{"a", "b"})
+	if err != nil || len(claimed) != 2 {
+		t.Fatalf("claim = %d, %v", len(claimed), err)
+	}
+	byChannel := map[string]ClaimedDelivery{}
+	for _, c := range claimed {
+		byChannel[c.ChannelID] = c
+	}
+	a, b := byChannel["a"], byChannel["b"]
+
+	if ok, err := s.ReleaseDelivery(context.Background(), a.EventID, "a", "wrong-owner", at); err != nil || ok {
+		t.Fatalf("stale release = %v, %v; want false", ok, err)
+	}
+	if ok, err := s.ReleaseDelivery(context.Background(), a.EventID, "a", a.Owner, at); err != nil || !ok {
+		t.Fatalf("release = %v, %v; want true", ok, err)
+	}
+	status, attempts, lease, lastError := deliveryStatus(t, s, a.EventID, "a")
+	if status != DeliveryPending || attempts != 0 || lease != nil || lastError != nil {
+		t.Fatalf("released delivery = %s/%d/%v/%v, want PENDING/0/nil/nil", status, attempts, lease, lastError)
+	}
+
+	// The released row is due immediately at the same time it was released,
+	// while the other lease remains active.
+	again, err := s.ClaimDeliveries(context.Background(), at, 10, time.Minute, []string{"a", "b"})
+	if err != nil || len(again) != 1 {
+		t.Fatalf("re-claim = %d, %v; want only the released row", len(again), err)
+	}
+	if again[0].ChannelID != "a" || again[0].Attempts != 0 {
+		t.Fatalf("re-claimed = %+v, want channel a with 0 attempts", again[0])
+	}
+	if ok, err := s.ReleaseDelivery(context.Background(), a.EventID, "a", a.Owner, at); err != nil || ok {
+		t.Fatalf("old owner release after re-claim = %v, %v; want false", ok, err)
+	}
+	if status, _, lease, _ := deliveryStatus(t, s, b.EventID, "b"); status != DeliveryPending || lease == nil {
+		t.Fatalf("untouched delivery b = %s/%v, want PENDING with its lease", status, lease)
+	}
+}
+
 func TestRescheduleDeliverySanitizesAndReleases(t *testing.T) {
 	s := openClean(t)
 	syncOne(t, s, "api", testNow)

@@ -73,23 +73,31 @@ func New(opts Options) (*Webhook, error) {
 	if err := httpsender.ValidateURL(opts.URL, opts.AllowPlaintext); err != nil {
 		return nil, fmt.Errorf("webhook: invalid URL: %w", err)
 	}
+	// Validate the caller's map first so malformed, reserved, oversized, or
+	// case-insensitively duplicated keys are still rejected rather than merged.
+	// Then build a canonical map: every existing key is unique by that check, so
+	// canonicalization cannot silently overwrite a conflicting user value.
 	if err := httpsender.ValidateHeaders(opts.Headers); err != nil {
 		return nil, fmt.Errorf("webhook: invalid headers: %w", err)
 	}
 
-	headers := opts.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
+	headers := make(http.Header, len(opts.Headers)+2)
+	for name, values := range opts.Headers {
+		canonical := http.CanonicalHeaderKey(name)
+		if canonical == "" {
+			return nil, fmt.Errorf("webhook: invalid headers: %w", httpsender.ErrInvalidRequest)
+		}
+		headers[canonical] = append(headers[canonical], values...)
 	}
-	if contentType := headers.Get("Content-Type"); contentType == "" {
+	if _, ok := headers["Content-Type"]; !ok {
 		headers.Set("Content-Type", "application/json")
 	} else {
-		mediaType, _, err := mime.ParseMediaType(contentType)
+		mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
 		if err != nil || !strings.EqualFold(mediaType, "application/json") {
 			return nil, errors.New("webhook: Content-Type must be application/json")
 		}
 	}
-	if headers.Get("User-Agent") == "" {
+	if _, ok := headers["User-Agent"]; !ok {
 		headers.Set("User-Agent", "PulseCheck")
 	}
 

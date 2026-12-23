@@ -99,9 +99,12 @@ func webhookHeaders(configured []config.NotificationHeader) http.Header {
 	if len(configured) == 0 {
 		return nil
 	}
+	// Configuration validation rejects case-insensitive duplicates before Build
+	// reaches this point. Set canonicalizes names so the http.Header map has one
+	// unambiguous key per header regardless of the spelling in YAML.
 	headers := make(http.Header, len(configured))
 	for _, header := range configured {
-		headers[header.Name] = []string{header.Value.Reveal()}
+		headers.Set(header.Name, header.Value.Reveal())
 	}
 	return headers
 }

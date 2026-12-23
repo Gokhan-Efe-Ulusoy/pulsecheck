@@ -567,6 +567,53 @@ func TestSendReadsSuccessBodyAndRejectsOversizedEnvelope(t *testing.T) {
 	}
 }
 
+func TestSendRejectsIncompleteSuccessEnvelopeFromRealServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		// The valid JSON prefix says ok:true, but the body is incomplete:
+		// Content-Length promises more bytes than are sent before close.
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":true}")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	tg, err := New(Options{
+		ID:                   "ops",
+		Token:                "123:ABC",
+		ChatID:               1,
+		APIBase:              server.URL,
+		AllowPlaintext:       true,
+		AllowPrivateNetworks: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = tg.Send(context.Background(), openedEvent())
+	if err == nil {
+		t.Fatal("incomplete 2xx Telegram response accepted as delivered")
+	}
+	var deliveryErr *notify.DeliveryError
+	if !errors.As(err, &deliveryErr) || deliveryErr.IsPermanent() {
+		t.Fatalf("classification = %v, want transient delivery error", err)
+	}
+	if !errors.Is(err, httpsender.ErrTransport) {
+		t.Fatalf("error = %v, want transport read failure", err)
+	}
+	for _, secret := range []string{"123:ABC", `{"ok":true}`} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked %q: %v", secret, err)
+		}
+	}
+}
+
 func TestSendNilReceiver(t *testing.T) {
 	var tg *Telegram
 	if tg.ID() != "" {

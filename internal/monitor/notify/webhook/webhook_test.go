@@ -71,6 +71,8 @@ func TestNewValidatesConfiguration(t *testing.T) {
 		{name: "content type suffix", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"Content-Type": {"application/jsonx"}}, Sender: valid.Sender}, wantErr: true},
 		{name: "content type params", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, Sender: valid.Sender}},
 		{name: "content type case", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"Content-Type": {"Application/JSON"}}, Sender: valid.Sender}},
+		{name: "case-insensitive duplicate header", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"content-type": {"application/json"}, "Content-Type": {"application/json"}}, Sender: valid.Sender}, wantErr: true},
+		{name: "case-insensitive duplicate reserved header", opts: Options{ID: "ops", URL: valid.URL, Headers: http.Header{"host": {"evil"}}, Sender: valid.Sender}, wantErr: true},
 		{name: "negative timeout", opts: Options{ID: "ops", URL: valid.URL, Timeout: -time.Second, Sender: valid.Sender}, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -93,6 +95,80 @@ func TestNewValidatesConfiguration(t *testing.T) {
 			}
 			if w.headers.Get("User-Agent") == "" {
 				t.Fatal("User-Agent was not defaulted")
+			}
+		})
+	}
+}
+
+func TestNewCanonicalizesHeadersWithoutCaseInsensitiveDuplicates(t *testing.T) {
+	tests := []struct {
+		name         string
+		headers      http.Header
+		wantHeaders  map[string]string
+		wantMapCount int
+	}{
+		{
+			name:         "lowercase content-type",
+			headers:      http.Header{"content-type": {"application/json"}},
+			wantHeaders:  map[string]string{"Content-Type": "application/json"},
+			wantMapCount: 2,
+		},
+		{
+			name:         "mixed-case content-type",
+			headers:      http.Header{"Content-Type": {"application/json; charset=utf-8"}},
+			wantHeaders:  map[string]string{"Content-Type": "application/json; charset=utf-8"},
+			wantMapCount: 2,
+		},
+		{
+			name:         "lowercase user-agent",
+			headers:      http.Header{"user-agent": {"Custom-Agent/1.0"}},
+			wantHeaders:  map[string]string{"User-Agent": "Custom-Agent/1.0"},
+			wantMapCount: 2,
+		},
+		{
+			name:         "mixed-case user-agent",
+			headers:      http.Header{"User-Agent": {"Custom-Agent/1.0"}},
+			wantHeaders:  map[string]string{"User-Agent": "Custom-Agent/1.0"},
+			wantMapCount: 2,
+		},
+		{
+			name:         "custom lowercase x-api-key",
+			headers:      http.Header{"x-api-key": {"header-secret"}},
+			wantHeaders:  map[string]string{"X-Api-Key": "header-secret"},
+			wantMapCount: 3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, err := New(Options{
+				ID:      "ops",
+				URL:     "https://example.com/hook",
+				Headers: tt.headers,
+				Sender:  &fakeSender{},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if len(w.headers) != tt.wantMapCount {
+				t.Fatalf("headers map = %v, want %d canonical entries", w.headers, tt.wantMapCount)
+			}
+			want := map[string]string{
+				"Content-Type": "application/json",
+				"User-Agent":   "PulseCheck",
+			}
+			for name, value := range tt.wantHeaders {
+				want[name] = value
+			}
+			for name, value := range want {
+				if got := w.headers.Values(name); len(got) != 1 || got[0] != value {
+					t.Errorf("header %q = %v, want [%q]", name, got, value)
+				}
+			}
+			for name := range w.headers {
+				if canonical := http.CanonicalHeaderKey(name); canonical != name {
+					t.Errorf("header key %q is not canonical (%q)", name, canonical)
+				}
 			}
 		})
 	}

@@ -272,17 +272,36 @@ func (s *Sender) response(resp *http.Response, readSuccessBody bool) (*Response,
 		if readSuccessBody {
 			// Opt-in only: a slow body must not turn an ordinary successful
 			// delivery into a timeout after the server already accepted it.
-			result.Body, result.BodyTruncated = readBounded(resp.Body, MaxResponseBodyBytes)
+			// A read failure still means the response was incomplete and must
+			// not be reported as a successful delivery.
+			body, truncated, err := readBounded(resp.Body, MaxResponseBodyBytes)
+			if err != nil {
+				return nil, s.readFailure(err)
+			}
+			result.Body, result.BodyTruncated = body, truncated
 		}
 		return result, nil
 	}
 
-	result.Body, result.BodyTruncated = readBounded(resp.Body, MaxResponseBodyBytes)
+	body, truncated, err := readBounded(resp.Body, MaxResponseBodyBytes)
+	if err != nil {
+		return nil, s.readFailure(err)
+	}
+	result.Body, result.BodyTruncated = body, truncated
 	return result, &StatusError{
 		Code:       resp.StatusCode,
 		RetryAfter: retryAfter,
 		Body:       result.Body,
 	}
+}
+
+// readFailure classifies a response-body read error without exposing the
+// underlying error, which may contain a URL, address, or response fragment.
+// Cancellation and deadlines keep their existing classification; every other
+// read failure is a transient transport failure.
+func (s *Sender) readFailure(err error) error {
+	_, classified := s.failure(nil, err)
+	return classified
 }
 
 func (s *Sender) failure(resp *http.Response, err error) (*Response, error) {
@@ -367,15 +386,19 @@ func (s *Sender) failure(resp *http.Response, err error) (*Response, error) {
 
 // readBounded reads at most limit bytes and reports whether the reader had
 // more data, so callers can reject an oversized body without buffering it.
-func readBounded(r io.Reader, limit int) ([]byte, bool) {
+// A read failure is returned to the caller; a normal EOF is not an error.
+func readBounded(r io.Reader, limit int) ([]byte, bool, error) {
 	if r == nil || limit <= 0 {
-		return nil, false
+		return nil, false, nil
 	}
-	body, _ := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	body, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return body, len(body) > limit, err
+	}
 	if len(body) > limit {
-		return body[:limit], true
+		return body[:limit], true, nil
 	}
-	return body, false
+	return body, false, nil
 }
 
 func cloneHeaders(header http.Header) http.Header {

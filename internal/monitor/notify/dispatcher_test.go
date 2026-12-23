@@ -47,14 +47,16 @@ type renewal struct {
 type fakeStore struct {
 	mu sync.Mutex
 
-	claimFn func(claimArgs) ([]store.ClaimedDelivery, error)
-	renewFn func(renewal) (bool, error)
-	markFn  func(completion) (bool, error)
-	resched func(completion) (bool, error)
-	failFn  func(completion) (bool, error)
+	claimFn   func(claimArgs) ([]store.ClaimedDelivery, error)
+	renewFn   func(renewal) (bool, error)
+	releaseFn func(completion) (bool, error)
+	markFn    func(completion) (bool, error)
+	resched   func(completion) (bool, error)
+	failFn    func(completion) (bool, error)
 
 	claims      []claimArgs
 	renewals    []renewal
+	released    []completion
 	delivered   []completion
 	rescheduled []completion
 	failed      []completion
@@ -88,6 +90,23 @@ func (f *fakeStore) RenewLease(
 	f.mu.Lock()
 	f.renewals = append(f.renewals, call)
 	fn := f.renewFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return true, nil
+}
+
+func (f *fakeStore) ReleaseDelivery(
+	_ context.Context,
+	eventID int64,
+	channelID, owner string,
+	now time.Time,
+) (bool, error) {
+	call := completion{EventID: eventID, ChannelID: channelID, Owner: owner, At: now}
+	f.mu.Lock()
+	f.released = append(f.released, call)
+	fn := f.releaseFn
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(call)
@@ -158,6 +177,12 @@ func (f *fakeStore) snapshot() (claims []claimArgs, renewals []renewal, delivere
 		append([]completion(nil), f.delivered...),
 		append([]completion(nil), f.rescheduled...),
 		append([]completion(nil), f.failed...)
+}
+
+func (f *fakeStore) releases() []completion {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]completion(nil), f.released...)
 }
 
 type fakeChannel struct {
@@ -1093,6 +1118,153 @@ func TestRunShutdownTimeoutCancelsInFlightAndPreservesPending(t *testing.T) {
 	}
 	if !rescheduled[0].Next.After(fixedNow) {
 		t.Errorf("next = %s, want after now", rescheduled[0].Next)
+	}
+}
+
+func TestRunShutdownCancellationDoesNotStartUnlaunchedDeliveries(t *testing.T) {
+	st := &fakeStore{}
+	deliveries := []store.ClaimedDelivery{
+		testDelivery("a", 42, 0),
+		testDelivery("b", 42, 0),
+		testDelivery("c", 42, 0),
+	}
+	for i := range deliveries {
+		deliveries[i].EventID = int64(10 + i)
+		deliveries[i].Owner = fmt.Sprintf("owner-%d", i)
+	}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return deliveries, nil
+	}
+
+	started := make(chan struct{})
+	var startOnce sync.Once
+	aCh := &fakeChannel{id: "a", sendFn: func(ctx context.Context, _ Event) error {
+		startOnce.Do(func() { close(started) })
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	bCh := &fakeChannel{id: "b"}
+	cCh := &fakeChannel{id: "c"}
+	d := newTestDispatcher(t, st, Options{
+		BatchSize:       3,
+		Concurrency:     1,
+		PollInterval:    5 * time.Millisecond,
+		RequestTimeout:  time.Hour,
+		ShutdownTimeout: 40 * time.Millisecond,
+		MaxAttempts:     1,
+		BaseRetryDelay:  time.Second,
+		MaxRetryDelay:   time.Minute,
+		Jitter:          jitterPtr(0),
+	}, aCh, bCh, cCh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop after shutdown timeout")
+	}
+
+	if got := len(aCh.sent()); got != 1 {
+		t.Errorf("started channel sends = %d, want 1", got)
+	}
+	if got := len(bCh.sent()); got != 0 {
+		t.Errorf("unlaunched channel b sends = %d, want 0", got)
+	}
+	if got := len(cCh.sent()); got != 0 {
+		t.Errorf("unlaunched channel c sends = %d, want 0", got)
+	}
+
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(rescheduled) != 0 {
+		t.Fatalf("delivered=%d rescheduled=%d, want only the started attempt recorded", len(delivered), len(rescheduled))
+	}
+	if len(failed) != 1 || failed[0].ChannelID != "a" || failed[0].Attempt != 1 {
+		t.Fatalf("failed = %+v, want only started channel a at attempt 1", failed)
+	}
+	if !strings.Contains(failed[0].Reason, "context canceled") {
+		t.Errorf("failure reason = %q, want context cancellation", failed[0].Reason)
+	}
+
+	releases := st.releases()
+	if len(releases) != 2 {
+		t.Fatalf("released claims = %d, want 2 unstarted deliveries", len(releases))
+	}
+	for i, release := range releases {
+		wantChannel := []string{"b", "c"}[i]
+		wantOwner := deliveries[i+1].Owner
+		if release.ChannelID != wantChannel || release.Owner != wantOwner {
+			t.Errorf("release[%d] = %+v, want channel %q owner %q", i, release, wantChannel, wantOwner)
+		}
+	}
+}
+
+func TestRunOnceCallerCancellationCancelsSendAndReturnsPromptly(t *testing.T) {
+	st := &fakeStore{}
+	st.claimFn = func(claimArgs) ([]store.ClaimedDelivery, error) {
+		return []store.ClaimedDelivery{testDelivery("ops", 42, 0)}, nil
+	}
+	started := make(chan struct{})
+	sendCtxErr := make(chan error, 1)
+	ch := &fakeChannel{id: "ops", sendFn: func(ctx context.Context, _ Event) error {
+		close(started)
+		<-ctx.Done()
+		sendCtxErr <- ctx.Err()
+		return ctx.Err()
+	}}
+	d := newTestDispatcher(t, st, Options{
+		RequestTimeout:  time.Hour,
+		ShutdownTimeout: time.Hour,
+		MaxAttempts:     3,
+		BaseRetryDelay:  time.Second,
+		MaxRetryDelay:   time.Minute,
+		Jitter:          jitterPtr(0),
+	}, ch)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.RunOnce(ctx)
+		done <- err
+	}()
+	<-started
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunOnce did not return promptly after caller cancellation")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("RunOnce cancellation took %s", elapsed)
+	}
+	select {
+	case err := <-sendCtxErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("send context error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("send context was not canceled")
+	}
+
+	_, _, delivered, rescheduled, failed := st.snapshot()
+	if len(delivered) != 0 || len(failed) != 0 || len(rescheduled) != 1 {
+		t.Fatalf("delivered=%d rescheduled=%d failed=%d, want one retryable attempt",
+			len(delivered), len(rescheduled), len(failed))
+	}
+	if rescheduled[0].Attempt != 1 || !strings.Contains(rescheduled[0].Reason, "context canceled") {
+		t.Errorf("rescheduled = %+v, want attempt 1 with context cancellation", rescheduled[0])
 	}
 }
 

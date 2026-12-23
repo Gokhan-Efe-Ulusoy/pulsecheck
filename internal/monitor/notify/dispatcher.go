@@ -46,6 +46,13 @@ type Store interface {
 	FailDelivery(ctx context.Context, eventID int64, channelID, owner string, attempt int, now time.Time, reason string) (bool, error)
 }
 
+// claimReleaser is the optional store extension used to return an unstarted
+// claim to the pending queue immediately. The concrete store implements it; a
+// Store that does not leaves the row to recover when its lease expires.
+type claimReleaser interface {
+	ReleaseDelivery(ctx context.Context, eventID int64, channelID, owner string, now time.Time) (bool, error)
+}
+
 // Channel is one configured notification destination. Send must honour ctx and
 // must wrap terminal failures with Permanent. Errors are assumed retryable.
 // Adapters must redact credentials, endpoint URLs, response bodies, and headers
@@ -315,7 +322,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 	if ctx == nil {
 		return 0, errors.New("notify: context is required")
 	}
-	return d.runOnce(ctx, context.WithoutCancel(ctx))
+	return d.runOnce(ctx, ctx)
 }
 
 func (d *Dispatcher) runOnce(ctx, sendParent context.Context) (int, error) {
@@ -343,17 +350,73 @@ func (d *Dispatcher) runOnce(ctx, sendParent context.Context) (int, error) {
 func (d *Dispatcher) process(ctx, sendParent context.Context, claimed []store.ClaimedDelivery) {
 	sem := make(chan struct{}, d.settings.concurrency)
 	var wg sync.WaitGroup
-	for _, claimed := range claimed {
-		claimed := claimed
-		sem <- struct{}{}
+	stoppedAt := len(claimed)
+
+dispatch:
+	for i, claimed := range claimed {
+		// Do not start another delivery once sends have been canceled for
+		// shutdown (or a RunOnce caller canceled its context). Checking again
+		// after acquiring a slot closes the race with a send that just
+		// released its slot while cancellation was in progress.
+		select {
+		case sem <- struct{}{}:
+		case <-sendParent.Done():
+			stoppedAt = i
+			break dispatch
+		}
+		if sendParent.Err() != nil {
+			<-sem
+			stoppedAt = i
+			break
+		}
+
 		wg.Add(1)
-		go func() {
+		go func(delivery store.ClaimedDelivery) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			d.deliver(ctx, sendParent, claimed)
-		}()
+			d.deliver(ctx, sendParent, delivery)
+		}(claimed)
+	}
+
+	if stoppedAt < len(claimed) {
+		// These deliveries were claimed but never handed to a send. Release
+		// their leases so they stay PENDING with unchanged attempts and are
+		// immediately claimable by a later dispatcher run.
+		d.releaseClaims(ctx, claimed[stoppedAt:])
 	}
 	wg.Wait()
+}
+
+func (d *Dispatcher) releaseClaims(ctx context.Context, deliveries []store.ClaimedDelivery) {
+	releaser, ok := d.store.(claimReleaser)
+	if !ok {
+		d.logger.Warn("notification store cannot release unstarted claims; relying on lease expiry",
+			"deliveries", len(deliveries),
+		)
+		return
+	}
+	writeCtx, cancel := d.writeContext(ctx)
+	defer cancel()
+
+	now := d.now()
+	for _, delivery := range deliveries {
+		ok, err := releaser.ReleaseDelivery(
+			writeCtx, delivery.EventID, delivery.ChannelID, delivery.Owner, now,
+		)
+		switch {
+		case err != nil:
+			d.logger.Error("releasing unstarted notification claim failed",
+				"channel", delivery.ChannelID,
+				"event_id", delivery.EventID,
+				"error", err,
+			)
+		case !ok:
+			d.logger.Warn("notification claim release was stale",
+				"channel", delivery.ChannelID,
+				"event_id", delivery.EventID,
+			)
+		}
+	}
 }
 
 func (d *Dispatcher) deliver(ctx, sendParent context.Context, delivery store.ClaimedDelivery) {
