@@ -114,8 +114,21 @@ access is involved.
   separates run cancellation from real probe failures
 - `executor`: bounded worker pool with per-monitor overlap rejection
 - `scheduler`: one priority-queue loop that schedules every monitor
-- `app`: opens the database, syncs configuration, starts pruning, and wires
-  the scheduler, executor, probe adapter, and state machine together
+- `notify`: event payload decoding, retry/error classification, and the
+  lease-aware dispatcher that polls the transactional outbox and delivers to
+  enabled channels
+- `notify/httpsender`: hardened HTTP transport shared by all channel adapters
+  (TLS 1.2 minimum, dial-time address policy, no proxy, no redirects, bounded
+  request and response I/O)
+- `notify/webhook`, `notify/discord`, `notify/telegram`: channel adapters that
+  format one event and map HTTP or transport outcomes onto the dispatcher's
+  retry classification
+- `notify/factory`: offline construction and deep validation of channel
+  adapters from `config.Notifications`; it validates disabled channels too and
+  never opens a socket
+- `app`: opens the database, syncs configuration, reconciles notification
+  channels, starts pruning, wires the scheduler, executor, probe adapter, state
+  machine, and notification dispatcher together
 
 ## Request Specification and Secrets
 
@@ -240,7 +253,17 @@ pulsecheck.yaml ──▶ monitor/config ──▶ validated monitors
                                           ▼
                                   store.ApplyOutcome
                                   result + state + incident
+                                  + optional notification outbox rows
                                   in one transaction
+                                          │
+                                          ▼
+                                  notify dispatcher
+                                  lease-aware claim → send
+                                  → complete / reschedule
+                                          │
+                                          ▼
+                                  enabled channel adapters
+                                  webhook / Discord / Telegram
 ```
 
 ### Scheduling and execution
@@ -264,7 +287,9 @@ pulsecheck.yaml ──▶ monitor/config ──▶ validated monitors
 
 `monitor/state.Apply` is pure and deterministic. It takes the current snapshot,
 the check outcome, and the configured thresholds, then returns the next
-snapshot plus an optional event:
+snapshot plus an optional event. The app turns an incident-opened event into
+an outbox event carrying the failure cause and a resolved event into one with
+an empty summary.
 
 - A monitor starts as `UNKNOWN`.
 - Consecutive failures at `failure_threshold` move it to `DOWN` and open an
@@ -295,9 +320,80 @@ snapshot plus an optional event:
   every row and recreating both indexes; foreign keys and existing history are
   preserved, and no destructive reset occurs.
 - Retention deletes only `check_results` older than `retention_days` (default
-  30). Monitor rows and incident history are never pruned.
+  30). Monitor rows and incident history are never pruned. When notifications
+  are configured, the same cutoff also prunes notification events whose
+  deliveries are all terminal; events with any `PENDING` delivery are retained.
 - The database is intended for a single monitor process on a local disk.
   Network shares and OneDrive-synchronised folders can have unreliable locking.
+
+### Notifications
+
+Notifications are optional and are enabled only when the YAML file contains a
+`notifications` section. Without it, channel validation is skipped, no
+dispatcher is started, reconciliation and outbox writes do not run, and
+notification retention pruning is skipped; monitor behavior is unchanged.
+
+When the section is present, `app.Run` validates and builds every configured
+channel through `notify/factory` before opening the database. Building is
+offline: it runs `config.Notifications.Validate` plus every adapter constructor
+(disabled channels included) and checks URL scheme, host, headers, Telegram
+token/chat ID, and transport flags without dialing. `allow_plaintext` and
+`insecure_skip_verify` are independent opt-ins and neither implies the other.
+The factory returns all configured channel IDs in configuration order and
+adapters only for enabled channels. `app` passes the full configured ID list to
+`store.ReconcileChannels` at startup (after monitor config sync and before the
+scheduler starts), and uses only the enabled adapters and their IDs for new
+deliveries and dispatcher claims.
+
+Incident opened and resolved transitions produce one outbox event in the same
+SQLite transaction as the check result, monitor state, and incident update.
+The event payload is a versioned JSON document containing event ID, event type,
+occurrence time, monitor ID and name, incident ID, previous/current status, and
+a summary: the opened summary is the failure cause, and the resolved summary is
+empty. One delivery row is created per enabled channel ID. Delivery is global
+to all enabled channels; there is no per-monitor routing.
+
+The dispatcher (`notify.Dispatcher`) starts before the scheduler and polls the
+outbox. It claims due deliveries in batches under a bounded concurrency, each
+with a lease renewed while the send is in flight, and completes or updates each
+delivery with separate ownership-checked writes. A delivery is attempted at
+most `max_attempts` (default 8) times before a transient failure becomes
+terminal `FAILED`; permanent failures become `FAILED` immediately. Retry
+backoff is exponential from `base_retry_delay` (default 30s), capped at
+`max_retry_delay` (default 1h). With `jitter` (default 0.2; `0` is
+deterministic), a clamped random sample `s` in `[0, 1]` scales each delay by
+`1 - jitter + 2 * jitter * s`. A server `Retry-After` or structured
+`retry_after` hint can lengthen the wait, never shorten it, and the final delay
+is capped at `max_retry_delay`.
+
+Delivery is **at-least-once**: a crash, lease expiry, or retry can resend a
+message, and there is no exactly-once guarantee. Consumers deduplicate on the
+event ID. Delivery leases and the outbox survive restarts, so pending rows for
+still-enabled channels are delivered on the next run. A configured channel with
+`enabled: false` receives no new delivery rows, and its existing pending rows
+stay `PENDING` untouched. A channel removed from configuration has its pending
+rows marked `FAILED` with the safe reason `channel is no longer configured`.
+Configuration changes require a restart; there is no hot reload.
+
+All channel adapters share `notify/httpsender`: proxy environment variables are
+ignored, redirects are refused, TLS 1.2 is the minimum, URL userinfo is
+rejected, and the resolved destination address is checked at dial time so DNS
+rebinding cannot bypass the private-network block. `allow_private_networks`
+lifts only that address block; `allow_plaintext` permits only `http://`;
+`insecure_skip_verify` disables only certificate verification for HTTPS.
+Successful 2xx response bodies are not read unless an adapter opts in; only
+Telegram opts in, with a bounded 8 KiB body. Telegram treats a 2xx response as
+success only when the strict JSON envelope reports `ok: true`. Missing,
+oversized, truncated, or malformed envelopes are transient; `ok: false` errors
+are classified from structured error code and `retry_after` only, never from
+the response description. Channel URLs, tokens, chat IDs, headers, and response
+bodies are redacted from errors, logs, and stored delivery errors.
+
+On cancellation, the scheduler stops and drains first while the dispatcher
+remains available; the dispatcher is then canceled and waits up to
+`shutdown_timeout` (default 15s) for in-flight sends. If the timeout expires,
+send contexts are canceled and the interrupted deliveries remain recoverable
+for retry; shutdown never waits indefinitely.
 
 ### Shutdown and cancellation
 
@@ -307,7 +403,8 @@ queued jobs, and in-flight checks finish. Completed non-canceled results are
 persisted before the process exits. A check is marked canceled only when the
 run context was canceled and the probe error matches the context error; a
 probe timeout or network error is always recorded as a failure, and a
-completed successful check is never downgraded.
+completed successful check is never downgraded. Notification shutdown is
+bounded by `notifications.dispatch.shutdown_timeout` as described above.
 
 ## Concurrency Design
 
@@ -482,6 +579,18 @@ The same convention is used for P50, P75, P90, and P95.
   indexes, foreign keys, and the AUTOINCREMENT high-water mark preserved,
   empty-database and repeated migration, rollback after a failed migration, and
   checks-only configuration changes preserving monitor state
+- Notifications: offline factory validation and adapter construction for all
+  three channel types, independent `allow_plaintext`/`insecure_skip_verify`
+  behavior, URL and transport validation, Telegram 2xx `ok:false`/malformed/
+  oversized/trailing-envelope classification, bounded response reading, jitter
+  on/off with capped backoff, bounded graceful and timeout shutdown, store
+  outbox leases/retries/retention, and redaction from errors, logs, and stored
+  delivery errors
+- `app.Run` notification wiring against real SQLite and `httptest` sinks:
+  opened/resolved delivery, enabled/disabled/removed channel reconciliation
+  with restart-pending recovery, no outbox writes without a `notifications`
+  section, and CLI `-validate` offline behavior with non-zero exits and no
+  secret leakage
 - Security: a sentinel configured as `body_contains`, a request header, or an
   authentication secret never appears in probe diagnostics, persisted check
   results, incident causes, or application logs
@@ -522,6 +631,23 @@ The same convention is used for P50, P75, P90, and P95.
   bounds; the decoded tree is discarded after the check. Exact numeric
   comparison additionally rejects number tokens longer than 128 bytes or with
   an exponent beyond ±10,000 before expanding through `big.Rat`.
+- Notification channels are a separate outbound surface with their own
+  hardening: URLs must use HTTPS unless `allow_plaintext` is set, URL userinfo,
+  fragments, and control characters are rejected, and private, loopback,
+  link-local, multicast, unspecified, and transition addresses are refused at
+  dial time unless `allow_private_networks` is set. TLS 1.2 is the minimum;
+  `insecure_skip_verify` disables certificate verification only and never
+  enables plaintext. Environment proxies are ignored and redirects are refused.
+  Request headers, bodies, and response bodies are bounded (8 KiB response
+  bodies), and only Telegram opts into reading a 2xx body to check its
+  `ok: true` envelope.
+- Notification request URLs, webhook URLs, headers, bot tokens, chat IDs, and
+  response bodies are treated as secrets and excluded from errors, logs,
+  persisted delivery errors, and `-validate` output. Delivery error text comes
+  from transport categories, HTTP status codes, Telegram error codes, and
+  bounded retry hints, never from response descriptions or free-form bodies.
+  `-validate` builds and validates the notification factory offline without
+  network access or creating the SQLite database.
 
 ### Response-body limits
 
@@ -634,8 +760,15 @@ Artifact naming is `pulsecheck_<version>_<os>_<arch>` (`.zip` on Windows,
 - Deterministic JSON assertions with a bounded path subset
 - Redirect credential controls and request/response size limits
 
-### Next — Notifications and trends
-- Webhook/Telegram/Discord delivery
+### Delivered — Incident notifications
+- Optional `notifications` configuration for webhook, Discord, and Telegram
+- Offline factory validation and `-validate` coverage
+- Transactional outbox, lease-aware dispatcher, retries with capped jittered
+  backoff, and bounded graceful shutdown
+- At-least-once delivery with enabled/disabled/removed channel reconciliation
+  and restart recovery
+
+### Next — Trends and dashboard
 - Per-endpoint latency trend queries
 - HTML dashboard
 

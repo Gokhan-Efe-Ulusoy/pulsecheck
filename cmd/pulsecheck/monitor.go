@@ -14,6 +14,7 @@ import (
 
 	monitorapp "github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/app"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/notify/factory"
 )
 
 // runMonitor implements the continuous monitoring subcommand. It is isolated
@@ -66,8 +67,19 @@ func runMonitor(args []string, stdout, stderr io.Writer) int {
 				enabled++
 			}
 		}
+		var notificationSummary string
+		if cfg.Notifications != nil {
+			built, err := factory.Build(cfg.Notifications)
+			if err != nil {
+				fmt.Fprintf(stderr, "pulsecheck monitor: %v\n", err)
+				return 1
+			}
+			notificationSummary = fmt.Sprintf("notifications valid: %d channel(s), %d enabled\n",
+				len(built.ConfiguredIDs), len(built.Channels))
+		}
 		fmt.Fprintf(stdout, "configuration valid: %d monitor(s), %d enabled, state file %s\n",
 			len(cfg.Monitors), enabled, cfg.StateFile)
+		fmt.Fprint(stdout, notificationSummary)
 		return 0
 	}
 

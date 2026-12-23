@@ -594,6 +594,11 @@ func findExampleConfig(t *testing.T) string {
 func TestExampleConfigParses(t *testing.T) {
 	t.Setenv("PULSECHECK_API_KEY", "example-key")
 	t.Setenv("PULSECHECK_API_TOKEN", "example-token")
+	t.Setenv("PULSECHECK_WEBHOOK_URL", "https://example.com/hooks/pulsecheck")
+	t.Setenv("PULSECHECK_WEBHOOK_AUTH", "Bearer example-header")
+	t.Setenv("PULSECHECK_DISCORD_WEBHOOK", "https://discord.com/api/webhooks/1/example")
+	t.Setenv("PULSECHECK_TELEGRAM_TOKEN", "123456:example-token")
+	t.Setenv("PULSECHECK_TELEGRAM_CHAT_ID", "-1001234567890")
 
 	cfg, err := Load(findExampleConfig(t))
 	if err != nil {
@@ -617,6 +622,26 @@ func TestExampleConfigParses(t *testing.T) {
 	}
 	if len(order.Checks.JSON) != 3 {
 		t.Errorf("order-api JSON assertions = %d, want 3", len(order.Checks.JSON))
+	}
+
+	if cfg.Notifications == nil {
+		t.Fatal("example config is missing the notifications section")
+	}
+	if got := len(cfg.Notifications.Channels); got != 3 {
+		t.Fatalf("example notification channels = %d, want 3", got)
+	}
+	wantTypes := []NotificationChannelType{
+		NotificationChannelWebhook,
+		NotificationChannelDiscord,
+		NotificationChannelTelegram,
+	}
+	for i, want := range wantTypes {
+		if got := cfg.Notifications.Channels[i].Type; got != want {
+			t.Errorf("notifications.channels[%d].type = %q, want %q", i, got, want)
+		}
+	}
+	if got := cfg.Notifications.Dispatch.Jitter; got != DefaultNotificationJitter {
+		t.Errorf("example dispatch.jitter = %v, want %v", got, DefaultNotificationJitter)
 	}
 }
 

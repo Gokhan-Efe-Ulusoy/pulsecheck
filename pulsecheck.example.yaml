@@ -120,3 +120,73 @@ monitors:
     interval: 30s
     timeout: 5s
     enabled: false
+
+# ---------------------------------------------------------------------------
+# Notifications (optional)
+# ---------------------------------------------------------------------------
+# When this section is present, every incident transition (opened or
+# resolved) is written to a transactional outbox in the same SQLite
+# transaction as the check result and incident update, then delivered to
+# every enabled channel. Delivery is at-least-once: a retry or a restart can
+# resend a message, so consumers should deduplicate on the event_id field.
+#
+# Delete this whole section to disable notifications. Setting a channel to
+# enabled: false stops new delivery to it but keeps its queued deliveries;
+# removing a channel from the list marks its queued deliveries FAILED.
+# Changes require a restart; there is no hot reload.
+#
+# Secrets: prefer "env:VARIABLE_NAME" so credentials never live in this file.
+# Literal values are accepted but stored in plain text. Secret values are
+# never printed by logs, errors, or -validate output. Because this example
+# references environment variables, -validate fails until they are set (or
+# until you delete the notification section).
+#
+# Security: channels are dialed through a hardened HTTP client that refuses
+# private/link-local/loopback addresses, ignores proxy environment variables,
+# refuses redirects, and requires TLS 1.2+. The allow_private_networks,
+# allow_plaintext, and insecure_skip_verify flags each relax exactly one of
+# those rules; use them only for trusted internal targets.
+notifications:
+  # Delivery loop tuning. Every value is optional; the defaults are shown.
+  # dispatch:
+  #   batch_size: 20
+  #   concurrency: 4
+  #   poll_interval: 5s
+  #   request_timeout: 10s
+  #   shutdown_timeout: 15s
+  #   max_attempts: 8
+  #   base_retry_delay: 30s
+  #   max_retry_delay: 1h
+  #   jitter: 0.2
+
+  # 1-32 channels. IDs must be unique, at most 128 characters, and match
+  # [A-Za-z0-9][A-Za-z0-9._-]*.
+  channels:
+    # Generic webhook: POSTs the versioned JSON event payload.
+    - id: ops-webhook
+      type: webhook
+      enabled: true
+      url: env:PULSECHECK_WEBHOOK_URL
+      headers:
+        Authorization: env:PULSECHECK_WEBHOOK_AUTH
+      # timeout: 10s
+      # allow_private_networks: false  # allow loopback/private targets
+      # allow_plaintext: false         # allow http:// URLs
+      # insecure_skip_verify: false    # disable TLS certificate checks only
+
+    # Discord incoming webhook. Plain text is the default; set embeds: true
+    # for a richer message. Mentions are always suppressed.
+    - id: ops-discord
+      type: discord
+      enabled: true
+      webhook_url: env:PULSECHECK_DISCORD_WEBHOOK
+      embeds: false
+
+    # Telegram bot. chat_id accepts a numeric ID, a negative group/channel ID,
+    # or an @channel username. Messages are sent as plain text.
+    - id: ops-telegram
+      type: telegram
+      enabled: true
+      token: env:PULSECHECK_TELEGRAM_TOKEN
+      chat_id: env:PULSECHECK_TELEGRAM_CHAT_ID
+      # api_base: https://api.telegram.org

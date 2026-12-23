@@ -47,6 +47,10 @@ type Outcome struct {
 	// Now is used for updated_at and incident created_at. When zero, the
 	// check completion time is used.
 	Now time.Time
+	// Notification, when non-nil, enqueues an outbox event and one delivery
+	// per channel in the same transaction as the result and incident change.
+	// A nil value preserves the pre-notification behavior.
+	Notification *Notification
 }
 
 // LoadMonitors returns every persisted monitor ordered by ID.
@@ -128,6 +132,11 @@ func (s *Store) ApplyOutcome(ctx context.Context, outcome Outcome) error {
 		return fmt.Errorf("store: unknown incident event %d", outcome.Incident)
 	}
 
+	channelIDs, err := validateNotification(outcome.Notification, outcome.Incident)
+	if err != nil {
+		return err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store: begin outcome: %w", err)
@@ -197,23 +206,53 @@ func (s *Store) ApplyOutcome(ctx context.Context, outcome Outcome) error {
 		return fmt.Errorf("store: update monitor %q: not found", result.MonitorID)
 	}
 
+	var incidentID int64
 	switch outcome.Incident {
 	case state.EventIncidentOpened:
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO incidents (monitor_id, started_at, cause, created_at)
 			VALUES (?, ?, ?, ?)`,
 			result.MonitorID, completed.UnixMilli(), outcome.Cause, now.UnixMilli(),
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("store: open incident: %w", err)
 		}
+		incidentID, err = res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("store: incident ID: %w", err)
+		}
 	case state.EventIncidentResolved:
-		if _, err := tx.ExecContext(ctx, `
+		if err := tx.QueryRowContext(ctx, `
+			SELECT id FROM incidents
+			WHERE monitor_id = ? AND resolved_at IS NULL`,
+			result.MonitorID,
+		).Scan(&incidentID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("store: resolve incident for %q: no open incident", result.MonitorID)
+			}
+			return fmt.Errorf("store: find open incident for %q: %w", result.MonitorID, err)
+		}
+		res, err := tx.ExecContext(ctx, `
 			UPDATE incidents
 			SET resolved_at = ?, resolution = ?
-			WHERE monitor_id = ? AND resolved_at IS NULL`,
-			completed.UnixMilli(), "recovered", result.MonitorID,
-		); err != nil {
+			WHERE id = ? AND resolved_at IS NULL`,
+			completed.UnixMilli(), "recovered", incidentID,
+		)
+		if err != nil {
 			return fmt.Errorf("store: resolve incident: %w", err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: resolve incident: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("store: resolve incident %d: already resolved", incidentID)
+		}
+	}
+
+	if outcome.Notification != nil {
+		if err := insertNotification(ctx, tx, outcome.Notification, channelIDs, result.MonitorID, incidentID, now); err != nil {
+			return err
 		}
 	}
 

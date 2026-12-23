@@ -15,6 +15,8 @@ import (
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/config"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/exec"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/executor"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/notify"
+	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/notify/factory"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/scheduler"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/state"
 	"github.com/Gokhan-Efe-Ulusoy/pulsecheck/internal/monitor/store"
@@ -48,6 +50,20 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 		clock = scheduler.SystemClock()
 	}
 
+	var notificationChannels []string
+	var notificationBuild *factory.Result
+	if cfg.Notifications != nil {
+		built, err := factory.Build(cfg.Notifications)
+		if err != nil {
+			return err
+		}
+		notificationBuild = built
+		notificationChannels = make([]string, 0, len(built.Channels))
+		for _, channel := range built.Channels {
+			notificationChannels = append(notificationChannels, channel.ID())
+		}
+	}
+
 	st, err := store.Open(ctx, cfg.StateFile)
 	if err != nil {
 		return err
@@ -72,13 +88,30 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 		"disabled", report.Disabled,
 	)
 
-	if deleted, err := pruneOnce(ctx, st, cfg.RetentionDays, clock.Now()); err != nil {
+	if notificationBuild != nil {
+		reconcileCtx, cancelReconcile := context.WithTimeout(ctx, writeTimeout)
+		reconciled, reconcileErr := st.ReconcileChannels(reconcileCtx, notificationBuild.ConfiguredIDs, clock.Now())
+		cancelReconcile()
+		if reconcileErr != nil {
+			return reconcileErr
+		}
+		logger.Info("notification channels reconciled",
+			"configured", len(notificationBuild.ConfiguredIDs),
+			"enabled", len(notificationBuild.Channels),
+			"failed", reconciled,
+		)
+	}
+
+	if results, events, err := pruneOnce(ctx, st, cfg.RetentionDays, clock.Now(), notificationBuild != nil); err != nil {
 		// Retention is maintenance, not a prerequisite for monitoring. A
 		// failed cleanup is logged and monitoring continues; the DELETE is a
 		// single atomic statement, so a failure cannot leave partial deletions.
 		logger.Error("startup retention pruning failed", "error", err)
 	} else {
-		logger.Info("pruned old check results", "deleted", deleted)
+		logger.Info("pruned old check results", "deleted", results)
+		if notificationBuild != nil {
+			logger.Info("pruned old notifications", "deleted", events)
+		}
 	}
 
 	pruneCtx, stopPrune := context.WithCancel(ctx)
@@ -86,7 +119,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 	pruneWG.Add(1)
 	go func() {
 		defer pruneWG.Done()
-		pruneLoop(pruneCtx, st, cfg.RetentionDays, clock, logger)
+		pruneLoop(pruneCtx, st, cfg.RetentionDays, clock, logger, notificationBuild != nil)
 	}()
 	defer func() {
 		stopPrune()
@@ -108,7 +141,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 	defer runner.Stop()
 
 	handle := func(result exec.Result) error {
-		return applyOutcome(ctx, st, cfg, snapshots, result, clock.Now(), logger)
+		return applyOutcome(ctx, st, cfg, snapshots, result, clock.Now(), logger, notificationChannels)
 	}
 
 	logger.Info("monitor starting",
@@ -117,6 +150,38 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) error {
 		"queue_size", cfg.QueueSize,
 		"state_file", cfg.StateFile,
 	)
+
+	if notificationBuild != nil {
+		dispatch := cfg.Notifications.Dispatch
+		dispatcher, err := notify.New(st, notify.Options{
+			EnabledChannels: notificationBuild.Channels,
+			BatchSize:       dispatch.BatchSize,
+			Concurrency:     dispatch.Concurrency,
+			PollInterval:    dispatch.PollInterval,
+			RequestTimeout:  dispatch.RequestTimeout,
+			ShutdownTimeout: dispatch.ShutdownTimeout,
+			MaxAttempts:     dispatch.MaxAttempts,
+			BaseRetryDelay:  dispatch.BaseRetryDelay,
+			MaxRetryDelay:   dispatch.MaxRetryDelay,
+			Jitter:          &dispatch.Jitter,
+			Logger:          logger,
+			Now:             clock.Now,
+		})
+		if err != nil {
+			return err
+		}
+		// Keep the dispatcher running while the scheduler drains its final
+		// checks, then stop it before the database is closed.
+		dispatchCtx, cancelDispatch := context.WithCancel(context.WithoutCancel(ctx))
+		notifyDone := make(chan error, 1)
+		go func() { notifyDone <- dispatcher.Run(dispatchCtx) }()
+		defer func() {
+			cancelDispatch()
+			if err := <-notifyDone; err != nil {
+				logger.Error("notification dispatcher stopped with error", "error", err)
+			}
+		}()
+	}
 
 	sched := scheduler.New(cfg.Monitors, clock)
 	err = sched.Run(ctx, runner, handle)
@@ -157,6 +222,7 @@ func applyOutcome(
 	result exec.Result,
 	now time.Time,
 	logger *slog.Logger,
+	notificationChannelIDs []string,
 ) error {
 	if result.Canceled {
 		return nil
@@ -178,15 +244,43 @@ func applyOutcome(
 		}
 	}
 
+	var notification *store.Notification
+	if (event == state.EventIncidentOpened || event == state.EventIncidentResolved) &&
+		len(notificationChannelIDs) > 0 {
+		previous := current.Status
+		notificationType := store.NotificationIncidentOpened
+		summary := cause
+		if event == state.EventIncidentResolved {
+			notificationType = store.NotificationIncidentResolved
+			previous = state.Down
+			summary = ""
+		} else if previous != state.Up {
+			// The v1 payload contract models incident.opened as an UP to
+			// DOWN transition. A first check that fails immediately moves a
+			// monitor from UNKNOWN to DOWN; normalize that transition for
+			// the event because the endpoint was not known to be down.
+			previous = state.Up
+		}
+		notification = &store.Notification{
+			Type:           notificationType,
+			MonitorName:    monitorDisplayName(cfg, result.MonitorID),
+			PreviousStatus: previous,
+			CurrentStatus:  next.Status,
+			Summary:        summary,
+			ChannelIDs:     append([]string(nil), notificationChannelIDs...),
+		}
+	}
+
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
 
 	if err := st.ApplyOutcome(writeCtx, store.Outcome{
-		Result:   result,
-		Snapshot: next,
-		Incident: event,
-		Cause:    cause,
-		Now:      now,
+		Result:       result,
+		Snapshot:     next,
+		Incident:     event,
+		Cause:        cause,
+		Now:          now,
+		Notification: notification,
 	}); err != nil {
 		return err
 	}
@@ -212,12 +306,30 @@ func applyOutcome(
 	return nil
 }
 
-func pruneOnce(ctx context.Context, st *store.Store, retentionDays int, now time.Time) (int64, error) {
-	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
-	return st.PruneResults(ctx, cutoff)
+func monitorDisplayName(cfg *config.Config, monitorID string) string {
+	for _, m := range cfg.Monitors {
+		if m.ID == monitorID {
+			return m.Name
+		}
+	}
+	return monitorID
 }
 
-func pruneLoop(ctx context.Context, st *store.Store, retentionDays int, clock scheduler.Clock, logger *slog.Logger) {
+func pruneOnce(ctx context.Context, st *store.Store, retentionDays int, now time.Time, notifications bool) (int64, int64, error) {
+	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	results, resultsErr := st.PruneResults(ctx, cutoff)
+	var events int64
+	var eventsErr error
+	if notifications {
+		events, eventsErr = st.PruneNotifications(ctx, cutoff)
+	}
+	if resultsErr != nil || eventsErr != nil {
+		return results, events, errors.Join(resultsErr, eventsErr)
+	}
+	return results, events, nil
+}
+
+func pruneLoop(ctx context.Context, st *store.Store, retentionDays int, clock scheduler.Clock, logger *slog.Logger, notifications bool) {
 	for {
 		timer := clock.NewTimer(pruneInterval)
 		select {
@@ -225,12 +337,15 @@ func pruneLoop(ctx context.Context, st *store.Store, retentionDays int, clock sc
 			timer.Stop()
 			return
 		case <-timer.C():
-			deleted, err := pruneOnce(ctx, st, retentionDays, clock.Now())
+			results, events, err := pruneOnce(ctx, st, retentionDays, clock.Now(), notifications)
 			if err != nil {
 				logger.Error("retention pruning failed", "error", err)
 				continue
 			}
-			logger.Info("pruned old check results", "deleted", deleted)
+			logger.Info("pruned old check results", "deleted", results)
+			if notifications {
+				logger.Info("pruned old notifications", "deleted", events)
+			}
 		}
 	}
 }

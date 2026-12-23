@@ -76,8 +76,32 @@ func TestStoreSmoke(t *testing.T) {
 		Incident: state.EventIncidentOpened,
 		Cause:    down.Error,
 		Now:      down.CompletedAt,
+		Notification: &Notification{
+			Type:           NotificationIncidentOpened,
+			MonitorName:    "Smoke",
+			PreviousStatus: state.Up,
+			CurrentStatus:  state.Down,
+			Summary:        down.Error,
+			ChannelIDs:     []string{"smoke-a", "smoke-b"},
+		},
 	}); err != nil {
 		t.Fatalf("ApplyOutcome down: %v", err)
+	}
+	if got := countRows(t, s, "notification_events"); got != 1 {
+		t.Fatalf("notification events = %d, want 1", got)
+	}
+	if got := countRows(t, s, "notification_deliveries"); got != 2 {
+		t.Fatalf("notification deliveries = %d, want 2", got)
+	}
+	claimed, err := s.ClaimDeliveries(ctx, down.CompletedAt, 10, time.Minute, []string{"smoke-a"})
+	if err != nil {
+		t.Fatalf("ClaimDeliveries opened: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].ChannelID != "smoke-a" {
+		t.Fatalf("claimed opened = %+v, want smoke-a", claimed)
+	}
+	if ok, err := s.MarkDelivered(ctx, claimed[0].EventID, "smoke-a", claimed[0].Owner, down.CompletedAt); err != nil || !ok {
+		t.Fatalf("MarkDelivered smoke-a = %v, %v", ok, err)
 	}
 
 	var open int
@@ -110,8 +134,25 @@ func TestStoreSmoke(t *testing.T) {
 		Snapshot: state.Snapshot{Status: state.Up, ConsecutiveSuccesses: 2},
 		Incident: state.EventIncidentResolved,
 		Now:      recovered.CompletedAt,
+		Notification: &Notification{
+			Type:           NotificationIncidentResolved,
+			MonitorName:    "Smoke",
+			PreviousStatus: state.Down,
+			CurrentStatus:  state.Up,
+			ChannelIDs:     []string{"smoke-a"},
+		},
 	}); err != nil {
 		t.Fatalf("ApplyOutcome recovered: %v", err)
+	}
+	claimed, err = s.ClaimDeliveries(ctx, recovered.CompletedAt, 10, time.Minute, []string{"smoke-a"})
+	if err != nil {
+		t.Fatalf("ClaimDeliveries resolved: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].EventType != NotificationIncidentResolved {
+		t.Fatalf("claimed resolved = %+v", claimed)
+	}
+	if ok, err := s.MarkDelivered(ctx, claimed[0].EventID, "smoke-a", claimed[0].Owner, recovered.CompletedAt); err != nil || !ok {
+		t.Fatalf("MarkDelivered resolved = %v, %v", ok, err)
 	}
 
 	if _, err := s.PruneResults(ctx, now.Add(24*time.Hour)); err != nil {
@@ -154,5 +195,32 @@ func TestStoreSmoke(t *testing.T) {
 	}
 	if incidents != 1 {
 		t.Errorf("incidents after prune = %d, want history preserved", incidents)
+	}
+
+	// The opened event's smoke-b delivery was never claimed before shutdown.
+	claimed, err = s.ClaimDeliveries(ctx, now.Add(3*time.Minute), 10, time.Minute, []string{"smoke-b"})
+	if err != nil {
+		t.Fatalf("ClaimDeliveries after reopen: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].ChannelID != "smoke-b" || claimed[0].EventType != NotificationIncidentOpened {
+		t.Fatalf("pending delivery after restart = %+v", claimed)
+	}
+	if ok, err := s.MarkDelivered(ctx, claimed[0].EventID, "smoke-b", claimed[0].Owner, now.Add(3*time.Minute)); err != nil || !ok {
+		t.Fatalf("MarkDelivered after reopen = %v, %v", ok, err)
+	}
+
+	var events, delivered int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_events`).Scan(&events); err != nil {
+		t.Fatalf("count notification events: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM notification_deliveries WHERE status = 'DELIVERED'`).Scan(&delivered); err != nil {
+		t.Fatalf("count delivered notifications: %v", err)
+	}
+	if events != 2 {
+		t.Errorf("notification events = %d, want 2", events)
+	}
+	if delivered != 3 {
+		t.Errorf("delivered notifications = %d, want 3", delivered)
 	}
 }
